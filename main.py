@@ -1,12 +1,14 @@
+import base64
 import hashlib
 import os
 import re
+import secrets
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Response, UploadFile
+from fastapi import FastAPI, HTTPException, Request, Response, UploadFile
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import (
     JSON,
@@ -19,9 +21,12 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import DeclarativeBase, Session, defer
+from sqlalchemy.orm import Session, defer
 
+from connection import Connection
 from documents import Invoice, render, sample
+from gmail import CALLBACK
+from inbox import Base, EmailSource, init_database
 from providers import extract, provider
 
 engine = create_engine(
@@ -30,10 +35,6 @@ engine = create_engine(
         "postgresql+psycopg://invoiceflow:localdemo@127.0.0.1:55432/invoiceflow",
     )
 )
-
-
-class Base(DeclarativeBase):
-    pass
 
 
 class Bill(Base):
@@ -111,14 +112,81 @@ def seed(s):
 
 @asynccontextmanager
 async def lifespan(app):
-    Base.metadata.create_all(engine)
+    init_database(engine)
     with Session(engine) as s, s.begin():
         if os.getenv("DEMO", "1") == "1" and not s.scalar(select(Bill.id)):
             seed(s)
-    yield
+        app.state.password = os.getenv("INVOICEFLOW_PASSWORD")
+        if (s.scalar(select(EmailSource.bill).limit(1))) and not app.state.password:
+            raise RuntimeError(
+                "Set INVOICEFLOW_PASSWORD for workspaces with Gmail imports."
+            )
+    connection = Connection(engine, ingest, app.state.password)
+    app.state.connection = connection
+    try:
+        yield
+    finally:
+        if connection.inbox:
+            connection.inbox.close()
 
 
 app = FastAPI(lifespan=lifespan)
+
+
+@app.middleware("http")
+async def authenticate(request, call_next):
+    if request.url.path == CALLBACK:
+        request.state.oauth = request.query_params
+        request.scope["query_string"] = b""
+    password = app.state.password
+    if password:
+        expected = b"Basic " + base64.b64encode(f"invoiceflow:{password}".encode())
+        if not secrets.compare_digest(
+            request.headers.get("authorization", "").encode(), expected
+        ):
+            return Response(
+                status_code=401,
+                headers={"WWW-Authenticate": 'Basic realm="InvoiceFlow"'},
+            )
+        if (
+            request.method not in ("GET", "HEAD")
+            and request.headers.get("x-invoiceflow") != "1"
+        ):
+            return Response(status_code=403)
+    response = await call_next(request)
+    if password:
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.post("/api/gmail/connect")
+def connect_gmail(response: Response):
+    return app.state.connection.begin(response)
+
+
+@app.get(CALLBACK)
+def gmail_callback(request: Request):
+    params = request.state.oauth
+    return app.state.connection.finish(
+        params.get("state", ""),
+        request.cookies.get("gmail_login", ""),
+        params.get("code", ""),
+    )
+
+
+@app.post("/api/gmail/disconnect")
+def disconnect_gmail():
+    return app.state.connection.disconnect()
+
+
+@app.post("/api/gmail/sync", status_code=202)
+def sync():
+    inbox = app.state.connection.inbox
+    if not inbox:
+        raise HTTPException(409, "Gmail is disabled.")
+    if not inbox.status["running"]:
+        inbox.wake.set()
+    return {"queued": True}
 
 
 def money(v):
@@ -191,9 +259,14 @@ def dashboard():
                 select(Bill.approved_po, Bill.id).where(Bill.approved_po.is_not(None))
             ).all()
         )
+        connection = app.state.connection
+        inbox = connection.inbox
+        emails = dict(s.execute(select(EmailSource.bill, EmailSource.details)).all())
         return {
+            "gmail": dict(inbox.status) if inbox else None,
+            "gmailLabel": connection.label if connection.enabled else None,
             "invoices": [
-                review(s, b, used)
+                dict(review(s, b, used), email=emails.get(b.id))
                 for b in s.scalars(
                     select(Bill).options(defer(Bill.pdf)).order_by(Bill.id.desc())
                 )
@@ -234,7 +307,10 @@ def pdf(id: int):
 
 @app.post("/api/invoices", status_code=201)
 def upload(file: UploadFile):
-    raw = file.file.read(8000001)
+    return ingest(file.file.read(8000001))
+
+
+def ingest(raw, email=None):
     if len(raw) > 8000000 or not raw.startswith(b"%PDF-"):
         raise HTTPException(422, "Choose a PDF of up to 8 MB.")
     with Session(engine) as s:
@@ -253,7 +329,9 @@ def upload(file: UploadFile):
         b = make_bill(d, raw, source)
         s.add(b)
         try:
-            audit(s, b, "Uploaded · " + source)
+            audit(s, b, ("Gmail import · " if email else "Uploaded · ") + source)
+            if email:
+                s.add(EmailSource(bill=b.id, details=email))
             s.commit()
         except IntegrityError:
             raise HTTPException(409, "Duplicate invoice for this supplier.")

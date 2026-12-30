@@ -1,5 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import {
+  Mail,
+  RefreshCw,
   Layers,
   FileText,
   ShoppingBag,
@@ -37,6 +39,12 @@ type Bill = Order & {
   issued: string;
   due: string;
   tax: string;
+  email?: {
+    sender: string;
+    subject: string;
+    received: string;
+    filename: string;
+  };
   source: string;
   version: number;
   status: string;
@@ -55,6 +63,15 @@ type Data = {
     at: string;
   }[];
   provider: string;
+  gmailLabel: string | null;
+  gmail: null | {
+    account: string;
+    label: string;
+    running: boolean;
+    checked: string | null;
+    error: string | null;
+    failed: number;
+  };
   demo: boolean;
 };
 const statuses = ["All invoices", "Needs review", "Ready", "Approved"];
@@ -81,7 +98,10 @@ const day = (s: string) =>
       })
     : "—";
 async function api(path: string, init?: RequestInit) {
-  const r = await fetch("/api/" + path, init);
+  const r = await fetch("/api/" + path, {
+    ...init,
+    headers: { ...init?.headers, "X-InvoiceFlow": "1" },
+  });
   if (!r.ok) {
     const msg = (await r.json().catch(() => null))?.detail;
     throw Error(
@@ -158,6 +178,65 @@ function App() {
       return () => clearTimeout(t);
     }
   }, [notice]);
+  const gmail = data?.gmail;
+  const [syncError, setSyncError] = useState(() =>
+    new URLSearchParams(location.search).get("gmail") === "failed"
+      ? "Gmail authorization was cancelled or failed. Try connecting again."
+      : "",
+  );
+  const [changing, change] = useState(false);
+  async function changeMailbox(action: "connect" | "disconnect") {
+    if (
+      action === "disconnect" &&
+      !confirm(
+        "Stop Gmail sync and delete saved credentials? Imported invoices will stay in InvoiceFlow.",
+      )
+    )
+      return;
+    change(true);
+    setSyncError("");
+    try {
+      const result = await api("gmail/" + action, { method: "POST" });
+      if (action === "connect") location.assign(result.url);
+      else location.replace("/");
+    } catch (e) {
+      setSyncError((e as Error).message);
+      change(false);
+    }
+  }
+  useEffect(() => {
+    if (changing || !gmail || busy || draft || upload) return;
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () => {
+        api("dashboard", { signal: controller.signal })
+          .then((next) => {
+            set(next);
+            setSyncError("");
+          })
+          .catch(() => {
+            if (!controller.signal.aborted)
+              setSyncError("Could not refresh Gmail status. Reload to retry.");
+          });
+      },
+      gmail.running ? 2500 : 15000,
+    );
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [gmail, busy, draft, upload, changing]);
+  async function syncMail() {
+    if (!data || !gmail) return;
+    setSyncError("");
+    set({ ...data, gmail: { ...gmail, running: true } });
+    try {
+      await api("gmail/sync", { method: "POST" });
+    } catch (e) {
+      setSyncError((e as Error).message);
+      set(data);
+    }
+  }
   if (!data) return <main>{error || "Loading invoices…"}</main>;
   const { invoices, orders, events } = data;
   const filtered = invoices
@@ -320,6 +399,57 @@ function App() {
         </div>
         {!tab ? (
           <>
+            {!gmail && data.gmailLabel && (
+              <div className="mailbar">
+                <Mail />
+                <strong>Gmail</strong>
+                <span role="status">
+                  {syncError ||
+                    `Import all PDFs labeled “${data.gmailLabel}” every two minutes. ${data.provider === "openai" ? "PDFs go to OpenAI." : ""}`}
+                </span>
+                <button
+                  disabled={changing}
+                  onClick={() => changeMailbox("connect")}
+                >
+                  {changing ? "Connecting…" : "Connect Gmail"}
+                </button>
+              </div>
+            )}
+            {gmail && (
+              <div className="mailbar">
+                <Mail />
+                <strong>
+                  {gmail.account || "Gmail"} · {gmail.label}
+                </strong>
+                <span role="status">
+                  {syncError ||
+                    (gmail.running
+                      ? "Checking for invoices…"
+                      : gmail.error ||
+                        (gmail.checked
+                          ? "Last checked " +
+                            new Date(gmail.checked).toLocaleString()
+                          : "Waiting for first sync"))}
+                  {!!gmail.failed && !gmail.running && (
+                    <em>
+                      {" "}
+                      · {gmail.failed} message(s) need attention. Sync again to
+                      retry.
+                    </em>
+                  )}
+                </span>
+                <button disabled={changing || gmail.running} onClick={syncMail}>
+                  <RefreshCw />
+                  Sync now
+                </button>
+                <button
+                  disabled={changing}
+                  onClick={() => changeMailbox("disconnect")}
+                >
+                  {changing ? "Disconnecting…" : "Disconnect"}
+                </button>
+              </div>
+            )}
             <div className="cards">
               {statuses.map((s, i) => {
                 const group = invoices.filter((b) => !i || b.status === s);
@@ -599,6 +729,19 @@ function App() {
                   PDF <ArrowUpRight />
                 </a>
               </div>
+              {draft.email && (
+                <section className="mailinfo">
+                  <strong>
+                    <Mail />
+                    {draft.email.sender || "Unknown sender"}
+                  </strong>
+                  <span>{draft.email.subject || "(No subject)"}</span>
+                  <span>
+                    {new Date(draft.email.received).toLocaleString()} ·{" "}
+                    {draft.email.filename || "PDF"}
+                  </span>
+                </section>
+              )}
               {!!draft.issues.length && (
                 <p role="alert">{draft.issues.join(" ")}</p>
               )}

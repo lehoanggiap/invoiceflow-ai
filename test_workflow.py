@@ -13,6 +13,8 @@ from providers import extract
 def client(monkeypatch):
     monkeypatch.setenv("INVOICE_PROVIDER", "labels")
     monkeypatch.setenv("DEMO", "1")
+    monkeypatch.delenv("GMAIL_ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("INVOICEFLOW_PASSWORD", raising=False)
     schema = "test_" + uuid4().hex
     engine = main.engine
     with engine.begin() as conn:
@@ -113,3 +115,336 @@ def test_openai_explicit(monkeypatch):
     parse.return_value.output_parsed = d
     assert extract(render(d)) == (d, "OpenAI")
     assert parse.call_args.kwargs["store"] is False
+
+
+def test_gmail(client, monkeypatch):
+    import base64
+
+    from gmail import Gmail
+    from inbox import Inbox
+
+    def encoded(i):
+        return base64.urlsafe_b64encode(render(sample(i))).decode().rstrip("=")
+
+    inbox = Inbox(main.engine, main.ingest, "test@example.org", "Invoices", None)
+    gmail = object.__new__(Gmail)
+    calls = []
+
+    def get(path, **params):
+        calls.append(path)
+        if path == "/profile":
+            return {"historyId": "10"}
+        if path == "/history":
+            return {"historyId": "11"}
+        if path == "/labels":
+            return {"labels": [{"name": "Invoices", "id": "L"}]}
+        if path == "/messages":
+            assert params["labelIds"] == "L"
+            if params["pageToken"]:
+                return {"messages": [{"id": "b"}]}
+            return {"messages": [{"id": "a"}], "nextPageToken": "p"}
+        if path == "/messages/b":
+            return {
+                "labelIds": ["L"],
+                "internalDate": "1000",
+                "payload": {"mimeType": "text/plain"},
+            }
+        if path == "/messages/a":
+            return {
+                "labelIds": ["L"],
+                "internalDate": "1000",
+                "payload": {
+                    "headers": [
+                        {"name": "From", "value": "vendor@example.org"},
+                        {"name": "Subject", "value": "Billing"},
+                    ],
+                    "parts": [
+                        {
+                            "parts": [
+                                {
+                                    "partId": "1",
+                                    "filename": "a.PDF",
+                                    "body": {"data": encoded(-1)},
+                                },
+                                {
+                                    "partId": "2",
+                                    "mimeType": "application/pdf",
+                                    "body": {"attachmentId": "remote"},
+                                },
+                                {"partId": "3", "mimeType": "image/png"},
+                            ]
+                        }
+                    ],
+                },
+            }
+        assert path == "/messages/a/attachments/remote"
+        if calls.count(path) <= 3:
+            raise OSError("offline")
+        return {"data": encoded(31)}
+
+    monkeypatch.setattr(gmail, "get", get)
+    for _ in range(4):
+        inbox.sync(gmail)
+        assert inbox.status["failed"] == 1
+    assert calls.count("/messages/a") == 3
+    assert calls.count("/messages/b") == 1
+    inbox.sync(gmail, retry=True)
+    inbox.sync(gmail)
+    assert inbox.status["failed"] == 0
+    assert calls.count("/messages/a") == 4
+    imported = [
+        b for b in client.get("/api/dashboard").json()["invoices"] if b["email"]
+    ]
+    assert len(imported) == 2
+    assert imported[-1]["email"] == {
+        "sender": "vendor@example.org",
+        "subject": "Billing",
+        "filename": "a.PDF",
+        "message_id": "a",
+        "received": "1970-01-01T00:00:01+00:00",
+    }
+    assert (
+        client.post(
+            "/api/invoices", files={"file": ("a.pdf", render(sample(-1)))}
+        ).status_code
+        == 409
+    )
+
+
+def test_sync_auth(client, monkeypatch):
+    from inbox import Inbox
+
+    assert client.post("/api/gmail/sync").status_code == 409
+    inbox = Inbox(main.engine, main.ingest, "test@example.org", "Invoices", None)
+    inbox.status["running"] = False
+    monkeypatch.setattr(main.app.state.connection, "inbox", inbox)
+    monkeypatch.setattr(main.app.state, "password", "test")
+    assert client.get("/api/dashboard").status_code == 401
+    client.auth = ("invoiceflow", "test")
+    assert client.get("/api/dashboard").json()["gmail"]["label"] == "Invoices"
+    assert client.post("/api/gmail/sync").status_code == 403
+    assert (
+        client.post("/api/gmail/sync", headers={"X-InvoiceFlow": "1"}).status_code
+        == 202
+    )
+    assert inbox.wake.is_set()
+    main.app.state.connection.inbox = None
+
+
+def test_background_sync(client, monkeypatch):
+    from threading import Event
+    from unittest.mock import Mock
+
+    import inbox
+
+    checked = Event()
+    gmail = Mock()
+    gmail.label_id.return_value = "L"
+    gmail.discover.return_value = "12"
+    gmail.close.side_effect = checked.set
+    from contextlib import closing
+
+    worker = inbox.Inbox(
+        main.engine, main.ingest, "test@example.org", "Invoices", lambda: closing(gmail)
+    )
+    worker.thread.start()
+    try:
+        assert checked.wait(3)
+        checked.clear()
+        worker.wake.set()
+        assert checked.wait(3)
+    finally:
+        worker.close()
+    assert gmail.discover.call_count == 2
+    assert worker.status["checked"]
+    assert not worker.status["error"]
+
+
+def test_history_recovery(client, monkeypatch):
+    from requests import HTTPError, Response
+
+    from gmail import Gmail
+    from inbox import Inbox
+
+    worker = Inbox(main.engine, main.ingest, "test@example.org", "Invoices", None)
+    gmail = object.__new__(Gmail)
+    calls = []
+
+    def get(path, **params):
+        calls.append(path)
+        if path == "/labels":
+            return {"labels": [{"name": "Invoices", "id": "L"}]}
+        if path == "/profile":
+            return {"historyId": "100" if calls.count(path) == 1 else "200"}
+        if path == "/messages":
+            return {"messages": [{"id": "old"}]}
+        if path == "/history":
+            assert params["labelId"] == "L"
+            if params["startHistoryId"] == "150":
+                response = Response()
+                response.status_code = 404
+                raise HTTPError(response=response)
+            assert params["startHistoryId"] == "100"
+            if not params["pageToken"]:
+                return {
+                    "history": [{"messagesAdded": [{"message": {"id": "new"}}]}],
+                    "nextPageToken": "next",
+                    "historyId": "150",
+                }
+            if calls.count(path) == 2:
+                raise OSError("interrupted")
+            return {
+                "historyId": "150",
+                "history": [
+                    {
+                        "labelsAdded": [
+                            {"labelIds": ["L"], "message": {"id": mid}}
+                            for mid in ("old", "later", "removed")
+                        ]
+                    }
+                ],
+            }
+        return {
+            "internalDate": "1000",
+            "payload": {},
+            "labelIds": [] if path.endswith("/removed") else ["L"],
+        }
+
+    monkeypatch.setattr(gmail, "get", get)
+    worker.sync(gmail)
+    with pytest.raises(OSError):
+        worker.sync(gmail)
+    worker.sync(gmail)
+    assert calls.count("/messages") == 1
+    worker.sync(gmail)
+    assert calls.count("/messages") == 2
+    for mid in ("old", "new", "later", "removed"):
+        assert calls.count("/messages/" + mid) == 1
+
+
+def test_job_migration(client):
+    from sqlalchemy.orm import Session
+
+    from inbox import MailJob, init_database
+
+    schema = main.engine.get_execution_options()["schema_translate_map"][None]
+    with main.engine.begin() as conn:
+        conn.execute(
+            text(f"ALTER TABLE {schema}.mail_jobs RENAME COLUMN message_id TO message")
+        )
+        conn.execute(text(f"DROP INDEX {schema}.ix_mail_jobs_account_state"))
+        conn.execute(
+            text(
+                f"INSERT INTO {schema}.mail_jobs (account,message,state) VALUES ('account','abc','done')"
+            )
+        )
+    init_database(main.engine)
+    init_database(main.engine)
+    with Session(main.engine) as s:
+        assert s.get(MailJob, ("account", "abc")).state == "done"
+
+
+def test_web_oauth(client, monkeypatch):
+    import json
+    from urllib.parse import parse_qs, urlparse
+
+    import requests
+    from cryptography.fernet import Fernet
+    from sqlalchemy.orm import Session
+
+    from connection import Connection, Mailbox
+    from gmail import CALLBACK, ROOT, SCOPES
+    from inbox import Inbox
+
+    assert client.post("/api/gmail/connect").status_code == 409
+    key = Fernet.generate_key()
+    monkeypatch.setenv("GMAIL_ENCRYPTION_KEY", key.decode())
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "client.example")
+    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "secret")
+    monkeypatch.delenv("GMAIL_REDIRECT_URI", raising=False)
+    monkeypatch.setattr(main.app.state, "password", "test")
+    connection = Connection(main.engine, main.ingest, "test")
+    main.app.state.connection = connection
+    client.auth = ("invoiceflow", "test")
+    client.headers["X-InvoiceFlow"] = "1"
+
+    def begin():
+        result = client.post("/api/gmail/connect")
+        params = parse_qs(urlparse(result.json()["url"]).query)
+        assert params["redirect_uri"] == ["http://127.0.0.1:8040" + CALLBACK]
+        assert params["scope"] == SCOPES
+        assert params["code_challenge_method"] == ["S256"]
+        assert params["access_type"] == ["offline"]
+        return params["state"][0]
+
+    state = begin()
+    assert (
+        client.get(CALLBACK, params={"state": "wrong", "code": "x"}).status_code == 400
+    )
+    assert (
+        client.get(
+            CALLBACK,
+            params={"state": state, "error": "access_denied"},
+            follow_redirects=False,
+        ).headers["location"]
+        == "/?gmail=failed"
+    )
+    state = begin()
+    calls = []
+
+    def send(self, request, **kwargs):
+        calls.append(request.url)
+        response = requests.Response()
+        response.status_code = 200
+        response.request = request
+        response.url = request.url
+        if request.url == "https://oauth2.googleapis.com/token":
+            if "grant_type=authorization_code" in str(request.body):
+                assert "code_verifier" in str(request.body)
+                data = {
+                    "access_token": "first_token",
+                    "refresh_token": "refresh_value",
+                    "expires_in": 3600,
+                    "token_type": "Bearer",
+                    "scope": SCOPES[0],
+                }
+            else:
+                assert "refresh_token=refresh_value" in str(request.body)
+                data = {
+                    "access_token": "second_token",
+                    "expires_in": 3600,
+                    "token_type": "Bearer",
+                }
+        else:
+            assert request.url == ROOT + "/profile"
+            data = {"emailAddress": "billing@example.org"}
+        response._content = json.dumps(data).encode()
+        return response
+
+    monkeypatch.setattr(requests.Session, "send", send)
+    monkeypatch.setattr(Inbox, "run", lambda self: None)
+    params = {"state": state, "code": "abc"}
+    result = client.get(CALLBACK, params=params, follow_redirects=False)
+    assert result.headers["location"] == "/"
+    assert client.get(CALLBACK, params=params).status_code == 400
+    assert (
+        client.get("/api/dashboard").json()["gmail"]["account"] == "billing@example.org"
+    )
+    connection.inbox.close()
+    restored = Connection(main.engine, main.ingest, "test")
+    main.app.state.connection = restored
+    with restored.open_client() as gmail:
+        from datetime import datetime
+
+        assert gmail.session.credentials.token == "first_token"
+        gmail.session.credentials.expiry = datetime(2000, 1, 1)
+        gmail.get("/profile")
+    with Session(main.engine) as session:
+        encrypted = session.get(Mailbox, 1).encrypted
+        assert b"refresh_value" not in encrypted
+        info = json.loads(Fernet(key).decrypt(encrypted))
+        assert info["token"] == "second_token"
+        assert info["refresh_token"] == "refresh_value"
+    assert client.post("/api/gmail/disconnect").status_code == 200
+    with Session(main.engine) as session:
+        assert session.get(Mailbox, 1) is None

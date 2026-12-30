@@ -33,3 +33,73 @@ test("upload and approve sample in a fresh demo", async ({ page, request }) => {
   await expect(page.getByText("Invoice approved")).toBeVisible();
   await expect(page.locator("tbody tr").first()).toContainText("Approved");
 });
+
+test("Gmail controls and invoice origin", async ({ page }) => {
+  const url = process.env.TEST_SERVER!;
+  await page.route("**/api/dashboard", async (route) => {
+    const response = await route.fetch();
+    const data = await response.json();
+    data.gmail = {
+      label: "Invoices",
+      running: false,
+      checked: new Date().toISOString(),
+      failed: 0,
+    };
+    data.invoices[0].email = {
+      sender: "billing@example.org",
+      subject: "December billing",
+      received: new Date().toISOString(),
+      filename: "bill.pdf",
+    };
+    await route.fulfill({ response, json: data });
+  });
+  await page.route("**/api/gmail/sync", async (route) => {
+    expect(route.request().headers()["x-invoiceflow"]).toBe("1");
+    await route.fulfill({ status: 202, json: { queued: true } });
+  });
+  await page.goto(url);
+  const sync = page.getByRole("button", { name: "Sync now" });
+  await sync.click();
+  await expect(sync).toBeDisabled();
+  await expect(sync).toBeEnabled();
+  await page.locator("tbody tr").first().click();
+  await expect(page.getByText("billing@example.org")).toBeVisible();
+  await expect(page.getByText("December billing")).toBeVisible();
+});
+
+test("connect and disconnect Gmail", async ({ page }) => {
+  const url = process.env.TEST_SERVER!;
+  let connected = false;
+  await page.route("**/api/dashboard", async (route) => {
+    const response = await route.fetch();
+    const data = await response.json();
+    data.gmailLabel = "Invoices";
+    data.gmail = connected
+      ? {
+          account: "billing@example.org",
+          label: "Invoices",
+          running: false,
+          checked: null,
+          failed: 0,
+        }
+      : null;
+    await route.fulfill({ response, json: data });
+  });
+  await page.route("**/api/gmail/connect", async (route) => {
+    expect(route.request().method()).toBe("POST");
+    connected = true;
+    await route.fulfill({ json: { url: url + "/?authorized" } });
+  });
+  await page.route("**/api/gmail/disconnect", async (route) => {
+    expect(route.request().method()).toBe("POST");
+    connected = false;
+    await route.fulfill({ json: { disconnected: true } });
+  });
+  await page.goto(url);
+  const connect = page.getByRole("button", { name: "Connect Gmail" });
+  await connect.click();
+  await expect(page.getByText(/billing@example.org/)).toBeVisible();
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Disconnect" }).click();
+  await expect(connect).toBeVisible();
+});

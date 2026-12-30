@@ -1,27 +1,25 @@
 # InvoiceFlow AI
 
-InvoiceFlow AI helps accounts payable teams spend less time retyping invoices and catch discrepancies before approval. It extracts data from PDFs, flags duplicates and compares each invoice with its purchase order. Reviewers can check the original document alongside the extracted fields and see exactly what needs attention.
-
-For example, a supplier invoices $2,520 against a $2,420 purchase order. InvoiceFlow flags the $100 difference and blocks approval until the reviewer resolves it.
+InvoiceFlow AI reduces manual entry for accounts payable teams and catches discrepancies before approval. When a supplier bills $2,520 against a $2,420 purchase order, InvoiceFlow flags the **$100 difference** and blocks approval until a reviewer resolves it.
 
 ## Architecture
 
-![InvoiceFlow AI architecture showing six steps from PDF upload to CSV export, with Qwen, OpenAI and PostgreSQL](portfolio/InvoiceFlow-Architecture.png)
+![InvoiceFlow architecture from PDF upload to CSV export](portfolio/InvoiceFlow-Architecture.png)
 
-The **React** dashboard connects to a **FastAPI** backend. The diagram shows a hosted Qwen integration via OpenRouter. The current app uses **Qwen via Ollama** or **OpenAI** for extraction. Python applies the approval rules independently of the AI model, and **PostgreSQL** stores the PDFs, purchase orders, invoice revisions and approval history.
+React connects to FastAPI. Python enforces approval rules, and PostgreSQL stores documents and audit history. Extraction uses local Qwen via Ollama or OpenAI. OpenRouter appears in the diagram as a design option.
 
 ## How it works
 
-![InvoiceFlow architecture from PDF upload through AI extraction, purchase order checks and human approval](portfolio/InvoiceFlow.png)
+![Invoice review and approval workflow](portfolio/InvoiceFlow.png)
 
-1. **Upload a PDF.** InvoiceFlow rejects identical files before calling the AI model.
-2. **Extract and validate.** The model reads supplier details, dates, line items and totals. The backend checks for duplicate invoice numbers from the same supplier, verifies the arithmetic and matches the supplier, currency and total to the purchase order.
-3. **Review and approve.** Reviewers correct errors against the original PDF. Approval locks the record and prevents reuse of the purchase order.
-4. **Export to CSV.** Filter invoices by status or search by supplier, invoice number or purchase order, then export the matching records.
+1. Upload PDFs or let InvoiceFlow check a Gmail label every two minutes. Identical files skip AI extraction.
+2. AI extracts invoice details. Python checks for duplicate invoice numbers, calculation errors and purchase order mismatches.
+3. Reviewers correct discrepancies against the PDF. Approval locks the invoice and prevents purchase order reuse.
+4. Filter invoices and export the results to CSV.
 
-## Setup
+## Local setup
 
-Use Docker Compose, Python 3.12+ with uv, Node.js 24 and Ollama. Start Ollama first, then run the following commands from the project directory.
+Requires Docker Compose, Python 3.12+ with uv, Node.js 24 and a running Ollama instance.
 
 ```sh
 ollama pull qwen3-vl:4b-instruct
@@ -31,6 +29,14 @@ uv sync --locked
 uv run uvicorn main:app --port 8040
 ```
 
-Open [InvoiceFlow](http://127.0.0.1:8040) and select **Upload invoice** to download a sample PDF. To use OpenAI instead, skip the Ollama steps and set `INVOICE_PROVIDER=openai` and `OPENAI_API_KEY` before starting FastAPI.
+Open [InvoiceFlow](http://127.0.0.1:8040) → **Upload invoice** for a sample PDF. Keep the app on localhost. Password protection is off by default.
 
-**The app has no built-in authentication.** Keep it on localhost and use sample documents until access controls are in place.
+For OpenAI, skip Ollama and set `INVOICE_PROVIDER=openai` and `OPENAI_API_KEY` before startup.
+
+### Gmail (optional)
+
+1. Enable the Gmail API and create a [Web application OAuth client](https://developers.google.com/identity/protocols/oauth2/web-server). Register `http://127.0.0.1:8040/api/gmail/callback` as the redirect URI.
+2. Set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `INVOICEFLOW_PASSWORD` and `GMAIL_ENCRYPTION_KEY` in a private `.env`. Generate the key once with `uv run python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'`.
+3. Start one server with `uv run --env-file .env uvicorn main:app --port 8040`. Sign in as `invoiceflow` and click **Connect Gmail**.
+
+Google grants mailbox-wide read access. InvoiceFlow imports all PDFs under the `Invoices` label (override with `GMAIL_LABEL`). OpenAI receives those files if selected. **Disconnect** deletes encrypted tokens and keeps imported invoices.
