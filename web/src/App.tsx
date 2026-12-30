@@ -1,0 +1,730 @@
+import { useState, useEffect, useRef } from "react";
+import {
+  Layers,
+  FileText,
+  ShoppingBag,
+  History,
+  Upload,
+  Download,
+  ChevronRight,
+  ChevronLeft,
+  Search,
+  X,
+  Check,
+  Clock3,
+  CircleCheck,
+  TriangleAlert,
+  Plus,
+  Trash2,
+  ArrowUpRight,
+  Orbit,
+  Mountain,
+  Hexagon,
+  Asterisk,
+  Triangle,
+  Sun,
+  Bolt,
+  Trees,
+  Box,
+  FileUp,
+  SlidersHorizontal,
+} from "lucide-react";
+import "@fontsource-variable/inter";
+type Order = { supplier: string; po: string; total: string; currency: string };
+type Bill = Order & {
+  id: number;
+  number: string;
+  issued: string;
+  due: string;
+  tax: string;
+  source: string;
+  version: number;
+  status: string;
+  issues: string[];
+  match: string;
+  items: { description: string; quantity: number; unit_price: string }[];
+};
+type Data = {
+  invoices: Bill[];
+  orders: Order[];
+  events: {
+    id: number;
+    bill: number;
+    action: string;
+    number: string;
+    at: string;
+  }[];
+  provider: string;
+  demo: boolean;
+};
+const statuses = ["All invoices", "Needs review", "Ready", "Approved"];
+const tabs = ["Invoices", "Purchase orders", "Activity"];
+const colors = ["#6654eb", "#d47a0b", "#2871df", "#08966c"];
+const amount = (b: Order) => {
+  try {
+    return b.total && Number.isFinite(+b.total)
+      ? Number(b.total).toLocaleString("en-US", {
+          style: "currency",
+          currency: b.currency,
+        })
+      : "—";
+  } catch {
+    return b.total + " " + b.currency;
+  }
+};
+const day = (s: string) =>
+  /^\d{4}-\d\d-\d\d$/.test(s)
+    ? new Date(s + "T12:00").toLocaleDateString("en-US", {
+        month: "short",
+        day: "numeric",
+        year: "numeric",
+      })
+    : "—";
+async function api(path: string, init?: RequestInit) {
+  const r = await fetch("/api/" + path, init);
+  if (!r.ok) {
+    const msg = (await r.json().catch(() => null))?.detail;
+    throw Error(
+      typeof msg === "string" ? msg : "Check the invoice fields and try again.",
+    );
+  }
+  return r.json();
+}
+function Supplier({ name }: { name: string }) {
+  const i = [
+    "Northstar",
+    "Vertex",
+    "Orbit",
+    "Forma",
+    "Summit",
+    "Layers",
+    "Aperture",
+    "Bolt",
+    "Pine",
+  ].indexOf(name.split(" ")[0]);
+  const Logo =
+    [Asterisk, Triangle, Orbit, Hexagon, Mountain, Layers, Sun, Bolt, Trees][
+      i
+    ] || Box;
+  return (
+    <span className="supplier">
+      <i
+        style={{
+          color:
+            [
+              "#6050e9",
+              "#212537",
+              "#287af3",
+              "#ef6242",
+              "#01997c",
+              "#8363ec",
+              "#de8620",
+              "#4864da",
+              "#23974e",
+            ][i] || "#64748b",
+        }}
+      >
+        <Logo size={20} strokeWidth={2.6} />
+      </i>
+      {name || "Unknown supplier"}
+    </span>
+  );
+}
+function App() {
+  const [data, set] = useState<Data>(),
+    [tab, T] = useState(0),
+    [filter, F] = useState(0),
+    [query, Q] = useState(""),
+    [page, P] = useState(0),
+    [draft, D] = useState<Bill>(),
+    [upload, U] = useState(false),
+    [busy, B] = useState(false),
+    [error, E] = useState(""),
+    [sort, S] = useState("Newest first"),
+    [notice, N] = useState("");
+  const modal = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    api("dashboard")
+      .then(set)
+      .catch((e) => E(e.message));
+  }, []);
+  useEffect(() => {
+    if (upload || draft) modal.current?.showModal();
+    else modal.current?.close();
+  }, [upload, draft]);
+  useEffect(() => {
+    if (notice) {
+      const t = setTimeout(() => N(""), 3000);
+      return () => clearTimeout(t);
+    }
+  }, [notice]);
+  if (!data) return <main>{error || "Loading invoices…"}</main>;
+  const { invoices, orders, events } = data;
+  const filtered = invoices
+    .filter(
+      (b) =>
+        (!filter || b.status === statuses[filter]) &&
+        [b.supplier, b.number, b.po]
+          .join(" ")
+          .toLowerCase()
+          .includes(query.toLowerCase()),
+    )
+    .sort((a, b) =>
+      sort === "Highest amount"
+        ? +b.total - +a.total
+        : sort === "Due date"
+          ? a.due.localeCompare(b.due)
+          : b.id - a.id,
+    );
+  function reset(i = 0) {
+    F(i);
+    P(0);
+    Q("");
+    S("Newest first");
+  }
+  function close() {
+    U(false);
+    D(undefined);
+    E("");
+  }
+  async function run(
+    action: () => Promise<number>,
+    message: string,
+    exit = false,
+  ) {
+    B(true);
+    E("");
+    try {
+      const id = await action();
+      const next: Data = await api("dashboard");
+      set(next);
+      close();
+      reset();
+      T(0);
+      if (!exit) D(next.invoices.find((b) => b.id === id));
+      else N(message);
+    } catch (e) {
+      E((e as Error).message);
+    } finally {
+      B(false);
+    }
+  }
+  function send(file: File) {
+    const body = new FormData();
+    body.append("file", file);
+    run(() => api("invoices", { method: "POST", body }), "");
+  }
+  function save(approve: boolean) {
+    if (draft)
+      run(
+        () =>
+          api(
+            "invoices/" +
+              draft.id +
+              "?version=" +
+              draft.version +
+              "&approve=" +
+              approve,
+            {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(draft),
+            },
+          ),
+        "Invoice approved",
+        approve,
+      );
+  }
+  function exportCsv() {
+    const fields = [
+      "supplier",
+      "number",
+      "issued",
+      "due",
+      "currency",
+      "total",
+      "po",
+      "status",
+    ] as const;
+    const csv = [
+      fields.join(","),
+      ...filtered.map((b) =>
+        fields
+          .map(
+            (k) =>
+              '"' +
+              String(b[k])
+                .replace(/^([=+@\-\s])/, "'$1")
+                .replaceAll('"', '""') +
+              '"',
+          )
+          .join(","),
+      ),
+    ].join("\r\n");
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+    a.download = "invoices.csv";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 500);
+  }
+  const locked = draft?.status === "Approved";
+  return (
+    <>
+      <header>
+        <nav>
+          <strong>
+            <b>
+              <Layers size={21} />
+            </b>
+            InvoiceFlow <small>AI</small>
+          </strong>
+          <section>
+            {tabs.map((s, i) => {
+              const Icon = [FileText, ShoppingBag, History][i];
+              return (
+                <button
+                  key={s}
+                  className={tab === i ? "active" : ""}
+                  onClick={() => {
+                    T(i);
+                    reset();
+                  }}
+                >
+                  <Icon />
+                  {s}
+                </button>
+              );
+            })}
+          </section>
+          <aside>
+            {data.demo ? "Demo workspace" : "Workspace"}
+            <i>GL</i>
+          </aside>
+        </nav>
+      </header>
+      <main>
+        <div className="heading">
+          <h1>{tabs[tab]}</h1>
+          {!tab && (
+            <div>
+              <button onClick={exportCsv}>
+                <Download />
+                Export
+              </button>
+              <button className="primary" onClick={() => U(true)}>
+                <Upload />
+                Upload invoice
+              </button>
+            </div>
+          )}
+        </div>
+        {!tab ? (
+          <>
+            <div className="cards">
+              {statuses.map((s, i) => {
+                const group = invoices.filter((b) => !i || b.status === s);
+                const Icon = [FileText, TriangleAlert, Clock3, CircleCheck][i];
+                const bars = Array.from(
+                  { length: 14 },
+                  (_, j) =>
+                    group.filter(
+                      (b) =>
+                        b.issued ===
+                        new Date(
+                          Date.now() - (13 - j) * 86400000,
+                        ).toLocaleDateString("sv-SE"),
+                    ).length,
+                );
+                return (
+                  <button
+                    key={s}
+                    style={{ color: colors[i] }}
+                    onClick={() => reset(i)}
+                  >
+                    <span>
+                      <i>
+                        <Icon />
+                      </i>
+                      {i === 0
+                        ? "Total invoices"
+                        : i === 2
+                          ? "Ready to approve"
+                          : s}
+                    </span>
+                    <div>
+                      <em>{group.length}</em>
+                      <div
+                        className="bars"
+                        title="Invoice counts by issue date over the past 14 days"
+                      >
+                        {bars.map((n, j) => (
+                          <u
+                            key={j}
+                            style={{
+                              height: 4 + n * 13,
+                              opacity: n ? 0.85 : 0.16,
+                            }}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+            <article>
+              <div className="tools">
+                <section>
+                  {statuses.map((s, i) => (
+                    <button
+                      key={s}
+                      className={filter === i ? "active" : ""}
+                      onClick={() => {
+                        F(i);
+                        P(0);
+                      }}
+                    >
+                      {s}
+                      <small>
+                        {invoices.filter((b) => !i || b.status === s).length}
+                      </small>
+                    </button>
+                  ))}
+                </section>
+                <div>
+                  <label className="search">
+                    <Search />
+                    <input
+                      value={query}
+                      placeholder="Search invoices..."
+                      onChange={(e) => {
+                        Q(e.target.value);
+                        P(0);
+                      }}
+                    />
+                  </label>
+                  <label className="sort" title={sort}>
+                    <SlidersHorizontal />
+                    <select
+                      aria-label="Sort invoices"
+                      value={sort}
+                      onChange={(e) => {
+                        S(e.target.value);
+                        P(0);
+                      }}
+                    >
+                      {["Newest first", "Highest amount", "Due date"].map(
+                        (s) => (
+                          <option key={s}>{s}</option>
+                        ),
+                      )}
+                    </select>
+                  </label>
+                </div>
+              </div>
+              <div className="scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      {[
+                        "Supplier",
+                        "Invoice no.",
+                        "Issue date",
+                        "Due date",
+                        "Amount",
+                        "Status",
+                        "",
+                      ].map((s) => (
+                        <th key={s}>{s}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filtered.slice(page * 10, page * 10 + 10).map((b) => (
+                      <tr key={b.id} onClick={() => D(b)}>
+                        <td>
+                          <button>
+                            <Supplier name={b.supplier} />
+                          </button>
+                        </td>
+                        <td>{b.number || "—"}</td>
+                        <td>{day(b.issued)}</td>
+                        <td>{day(b.due)}</td>
+                        <td>
+                          <strong>{amount(b)}</strong>
+                        </td>
+                        <td>
+                          <span
+                            className="pill"
+                            style={{
+                              color: colors[statuses.indexOf(b.status)],
+                            }}
+                          >
+                            {b.status}
+                          </span>
+                        </td>
+                        <td>
+                          <ChevronRight />
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {!filtered.length && <p>No matching invoices</p>}
+              <footer>
+                {filtered.length ? page * 10 + 1 : 0}–
+                {Math.min(filtered.length, page * 10 + 10)} of {filtered.length}{" "}
+                invoices
+                <div>
+                  <button disabled={!page} onClick={() => P(page - 1)}>
+                    <ChevronLeft />
+                  </button>
+                  <button
+                    disabled={page * 10 + 10 >= filtered.length}
+                    onClick={() => P(page + 1)}
+                  >
+                    <ChevronRight />
+                  </button>
+                </div>
+              </footer>
+            </article>
+          </>
+        ) : tab === 1 ? (
+          <article className="scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Supplier</th>
+                  <th>Order</th>
+                  <th>Amount</th>
+                  <th>Approved invoice</th>
+                </tr>
+              </thead>
+              <tbody>
+                {orders.map((o) => (
+                  <tr key={o.po}>
+                    <td>
+                      <Supplier name={o.supplier} />
+                    </td>
+                    <td>{o.po}</td>
+                    <td>{amount(o)}</td>
+                    <td>
+                      {invoices.find(
+                        (b) => b.po === o.po && b.status === "Approved",
+                      )?.number || "—"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </article>
+        ) : (
+          <article>
+            {events.map((e) => (
+              <button
+                className="event"
+                key={e.id}
+                onClick={() => D(invoices.find((b) => b.id === e.bill))}
+              >
+                {e.number} · {e.action}
+                <time>{new Date(e.at).toLocaleString()}</time>
+              </button>
+            ))}
+          </article>
+        )}
+      </main>
+      {notice && <output>{notice}</output>}
+      <dialog
+        ref={modal}
+        onCancel={(e) => {
+          e.preventDefault();
+          if (!busy) close();
+        }}
+      >
+        <footer>
+          <h2>
+            {upload ? "Upload invoice" : draft?.number || "Invoice details"}
+          </h2>
+          <button disabled={busy} aria-label="Close" onClick={close}>
+            <X />
+          </button>
+        </footer>
+        {upload && (
+          <div className="upload">
+            <label
+              onDragOver={(e) => e.preventDefault()}
+              onDrop={(e) => {
+                e.preventDefault();
+                if (!busy && e.dataTransfer.files[0])
+                  send(e.dataTransfer.files[0]);
+              }}
+            >
+              <FileUp size={32} />
+              {busy
+                ? "Extracting invoice…"
+                : "Drop a PDF here or click to browse"}
+              <span>Up to 8 MB</span>
+              <input
+                type="file"
+                disabled={busy}
+                hidden
+                accept="application/pdf"
+                onChange={(e) => {
+                  if (e.target.files?.length) send(e.target.files[0]);
+                  e.target.value = "";
+                }}
+              />
+            </label>
+            <p>
+              {data.provider === "openai"
+                ? "Uploads are sent to OpenAI for extraction."
+                : data.provider === "labels"
+                  ? "Local text extraction for labeled PDFs."
+                  : "Local Qwen vision · Up to 6 pages. If unavailable, the local text parser will run instead."}
+            </p>
+            {data.demo && <a href="/api/sample">Download sample invoice</a>}
+          </div>
+        )}
+        {draft && (
+          <div className="review">
+            <iframe
+              title="Invoice PDF"
+              src={"/api/invoices/" + draft.id + "/pdf"}
+            />
+            <fieldset disabled={locked || busy}>
+              <div>
+                {draft.source} · {draft.status}
+                <a href={"/api/invoices/" + draft.id + "/pdf"} target="_blank">
+                  PDF <ArrowUpRight />
+                </a>
+              </div>
+              {!!draft.issues.length && (
+                <p role="alert">{draft.issues.join(" ")}</p>
+              )}
+              <div className="fields">
+                {(
+                  [
+                    "supplier",
+                    "number",
+                    "issued",
+                    "due",
+                    "po",
+                    "currency",
+                    "tax",
+                    "total",
+                  ] as const
+                ).map((k, i) => (
+                  <label key={k}>
+                    {
+                      [
+                        "Supplier",
+                        "Invoice number",
+                        "Issue date",
+                        "Due date",
+                        "Purchase order",
+                        "Currency",
+                        "Tax",
+                        "Total",
+                      ][i]
+                    }
+                    <input
+                      list={k === "po" ? "orders" : undefined}
+                      value={draft[k]}
+                      onChange={(e) => D({ ...draft, [k]: e.target.value })}
+                    />
+                  </label>
+                ))}
+              </div>
+              <datalist id="orders">
+                {orders.map((o) => (
+                  <option key={o.po} value={o.po}>
+                    {o.supplier} · {amount(o)}
+                  </option>
+                ))}
+              </datalist>
+              <h3>Line items</h3>
+              {draft.items.map((item, i) => (
+                <div className="line" key={i}>
+                  {(["description", "quantity", "unit_price"] as const).map(
+                    (k, j) => (
+                      <label key={k}>
+                        {["Description", "Qty", "Unit price"][j]}
+                        <input
+                          value={item[k]}
+                          type={j === 1 ? "number" : "text"}
+                          onChange={(e) =>
+                            D({
+                              ...draft,
+                              items: draft.items.map((a, n) =>
+                                n === i
+                                  ? {
+                                      ...a,
+                                      [k]:
+                                        j === 1
+                                          ? +e.target.value
+                                          : e.target.value,
+                                    }
+                                  : a,
+                              ),
+                            })
+                          }
+                        />
+                      </label>
+                    ),
+                  )}
+                  {!locked && (
+                    <button
+                      aria-label="Remove item"
+                      onClick={() =>
+                        D({
+                          ...draft,
+                          items: draft.items.filter((_, n) => n !== i),
+                        })
+                      }
+                    >
+                      <Trash2 />
+                    </button>
+                  )}
+                </div>
+              ))}
+              {!locked && (
+                <button
+                  onClick={() =>
+                    D({
+                      ...draft,
+                      items: [
+                        ...draft.items,
+                        { description: "", quantity: 1, unit_price: "" },
+                      ],
+                    })
+                  }
+                >
+                  <Plus />
+                  Add item
+                </button>
+              )}
+            </fieldset>
+          </div>
+        )}
+        {error && <p role="alert">{error}</p>}
+        {draft && !locked && (
+          <footer>
+            <button disabled={busy} onClick={() => save(false)}>
+              Save changes
+            </button>
+            <button
+              className="primary"
+              disabled={busy}
+              onClick={() => save(true)}
+            >
+              <Check />
+              Approve invoice
+            </button>
+          </footer>
+        )}
+      </dialog>
+    </>
+  );
+}
+export default App;
