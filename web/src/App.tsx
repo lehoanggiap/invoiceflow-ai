@@ -57,7 +57,7 @@ type Data = {
   orders: Order[];
   events: {
     id: number;
-    bill: number;
+    bill: number | null;
     action: string;
     number: string;
     at: string;
@@ -651,16 +651,25 @@ function App() {
           </article>
         ) : (
           <article>
-            {events.map((e) => (
-              <button
-                className="event"
-                key={e.id}
-                onClick={() => D(invoices.find((b) => b.id === e.bill))}
-              >
-                {e.number} · {e.action}
-                <time>{new Date(e.at).toLocaleString()}</time>
-              </button>
-            ))}
+            {events.map((e) =>
+              e.bill === null ? (
+                <div className="event skipped" key={e.id}>
+                  <span>
+                    {e.number} · {e.action}
+                  </span>
+                  <time>{new Date(e.at).toLocaleString()}</time>
+                </div>
+              ) : (
+                <button
+                  className="event"
+                  key={e.id}
+                  onClick={() => D(invoices.find((b) => b.id === e.bill))}
+                >
+                  {e.number} · {e.action}
+                  <time>{new Date(e.at).toLocaleString()}</time>
+                </button>
+              ),
+            )}
           </article>
         )}
       </main>

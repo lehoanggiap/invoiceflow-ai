@@ -13,7 +13,7 @@ React connects to FastAPI. Python enforces approval rules, and PostgreSQL stores
 ![Invoice review and approval workflow](portfolio/InvoiceFlow.png)
 
 1. Upload PDFs or let InvoiceFlow check a Gmail label every two minutes. Identical files skip AI extraction.
-2. AI extracts invoice details. Python checks for duplicate invoice numbers, calculation errors and purchase order mismatches.
+2. AI classifies each PDF and extracts invoice details in one request. Gmail skips recognized non-invoices and logs them in Activity. Python checks for duplicate invoice numbers, calculation errors and purchase order mismatches.
 3. Reviewers correct discrepancies against the PDF. Approval locks the invoice and prevents purchase order reuse.
 4. Filter invoices and export the results to CSV.
 
@@ -39,4 +39,4 @@ For OpenAI, skip Ollama and set `INVOICE_PROVIDER=openai` and `OPENAI_API_KEY` b
 2. Set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `INVOICEFLOW_PASSWORD` and `GMAIL_ENCRYPTION_KEY` in a private `.env`. Generate the key once with `uv run python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'`.
 3. Start one server with `uv run --env-file .env uvicorn main:app --port 8040`. Sign in as `invoiceflow` and click **Connect Gmail**.
 
-Google grants mailbox-wide read access. InvoiceFlow imports all PDFs under the `Invoices` label (override with `GMAIL_LABEL`). OpenAI receives those files if selected. **Disconnect** deletes encrypted tokens and keeps imported invoices.
+Google grants mailbox-wide read access. InvoiceFlow checks all PDFs under the `Invoices` label (override with `GMAIL_LABEL`). OpenAI receives those files if selected. **Disconnect** deletes encrypted tokens and keeps imported invoices.

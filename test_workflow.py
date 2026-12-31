@@ -6,7 +6,7 @@ from sqlalchemy import text
 
 import main
 from documents import render, sample
-from providers import extract
+from providers import Extraction, extract
 
 
 @pytest.fixture
@@ -85,11 +85,17 @@ def test_qwen_default_and_fallback(monkeypatch):
         assert url.startswith("http://127.0.0.1:")
         payload = kwargs["json"]
         assert payload["messages"][0]["images"][0].startswith("iVBOR")
-        assert "total" in payload["format"]["properties"]
+        assert "document_type" in payload["format"]["properties"]
         return httpx.Response(
             200,
             request=httpx.Request("POST", url),
-            json={"message": {"content": d.model_dump_json()}},
+            json={
+                "message": {
+                    "content": Extraction(
+                        document_type="invoice", invoice=d
+                    ).model_dump_json()
+                }
+            },
         )
 
     monkeypatch.setattr(httpx, "post", fake)
@@ -112,7 +118,7 @@ def test_openai_explicit(monkeypatch):
     monkeypatch.setattr(openai, "OpenAI", client)
     parse = client.return_value.responses.parse
     d = sample(1)
-    parse.return_value.output_parsed = d
+    parse.return_value.output_parsed = Extraction(document_type="invoice", invoice=d)
     assert extract(render(d)) == (d, "OpenAI")
     assert parse.call_args.kwargs["store"] is False
 
@@ -448,3 +454,61 @@ def test_web_oauth(client, monkeypatch):
     assert client.post("/api/gmail/disconnect").status_code == 200
     with Session(main.engine) as session:
         assert session.get(Mailbox, 1) is None
+
+
+@pytest.mark.parametrize(
+    ("heading", "category"),
+    [("RECEIPT", "receipt"), ("QUOTATION", "quote"), ("CREDIT NOTE", "credit note")],
+)
+def test_non_invoice(client, heading, category):
+    import io
+
+    from reportlab.pdfgen.canvas import Canvas
+
+    buf = io.BytesIO()
+    canvas = Canvas(buf)
+    canvas.drawString(40, 700, heading)
+    canvas.drawString(40, 660, "Invoice: INV-202")
+    canvas.save()
+    before = client.get("/api/dashboard").json()
+    response = client.post("/api/invoices", files={"file": ("doc.pdf", buf.getvalue())})
+    assert response.status_code == 422
+    assert category in response.json()["detail"]
+    assert (
+        main.ingest(buf.getvalue(), {"message_id": "id", "filename": "doc.pdf"}) is None
+    )
+    after = client.get("/api/dashboard").json()
+    assert after["invoices"] == before["invoices"]
+    assert after["events"][0]["action"] == "Gmail skipped · " + category
+    assert after["events"][0]["bill"] is None
+
+
+@pytest.mark.parametrize(
+    ("kind", "detail"),
+    [("credit_note", "credit note"), ("unknown", "Extraction failed")],
+)
+def test_ai_classification(client, monkeypatch, kind, detail):
+    import httpx
+
+    monkeypatch.setenv("INVOICE_PROVIDER", "qwen")
+    calls = []
+
+    def fake(url, **kwargs):
+        calls.append(url)
+        return httpx.Response(
+            200,
+            request=httpx.Request("POST", url),
+            json={
+                "message": {
+                    "content": Extraction(
+                        document_type=kind, invoice=None
+                    ).model_dump_json()
+                }
+            },
+        )
+
+    monkeypatch.setattr(httpx, "post", fake)
+    response = client.post("/api/invoices", files={"file": ("pdf", render(sample(-1)))})
+    assert response.status_code == 422
+    assert detail in response.json()["detail"]
+    assert len(calls) == 1

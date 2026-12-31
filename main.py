@@ -24,7 +24,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, defer
 
 from connection import Connection
-from documents import Invoice, render, sample
+from documents import Invoice, NonInvoice, render, sample
 from gmail import CALLBACK
 from inbox import Base, EmailSource, init_database
 from providers import extract, provider
@@ -117,7 +117,10 @@ async def lifespan(app):
         if os.getenv("DEMO", "1") == "1" and not s.scalar(select(Bill.id)):
             seed(s)
         app.state.password = os.getenv("INVOICEFLOW_PASSWORD")
-        if (s.scalar(select(EmailSource.bill).limit(1))) and not app.state.password:
+        if not app.state.password and (
+            s.scalar(select(EmailSource.bill).limit(1))
+            or s.scalar(select(Event.id).where(Event.bill.is_(None)).limit(1))
+        ):
             raise RuntimeError(
                 "Set INVOICEFLOW_PASSWORD for workspaces with Gmail imports."
             )
@@ -320,6 +323,24 @@ def ingest(raw, email=None):
             raise HTTPException(409, "This PDF is already in your inbox.")
     try:
         d, source = extract(raw)
+    except NonInvoice as exc:
+        kind = str(exc)
+        if email is None:
+            raise HTTPException(
+                422, f"Document type: {kind}. Upload an invoice PDF."
+            ) from exc
+        with Session(engine) as s, s.begin():
+            s.add(
+                Event(
+                    action=f"Gmail skipped · {kind}",
+                    at=datetime.now(UTC).isoformat(),
+                    snapshot={
+                        "number": email.get("filename") or "PDF attachment",
+                        "message_id": email["message_id"],
+                    },
+                )
+            )
+        return None
     except Exception as exc:
         raise HTTPException(
             422,

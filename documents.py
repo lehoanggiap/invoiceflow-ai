@@ -26,17 +26,40 @@ class Invoice(BaseModel):
     items: list[Item]
 
 
+class NonInvoice(Exception):
+    pass
+
+
 def parse_labels(raw):
     pdf = PdfReader(io.BytesIO(raw))
     if len(pdf.pages) > 10:
         raise ValueError()
     content = "\n".join(p.extract_text() for p in pdf.pages)
 
+    heading = content.strip().split("\n", 1)[0].strip()
+    for pattern, kind in [
+        (r"(?:sales |payment )?receipt", "receipt"),
+        (r"quote|quotation|estimate", "quote"),
+        (r"credit (?:note|memo)", "credit note"),
+        (r"pro[ -]?forma invoice", "other"),
+    ]:
+        if re.fullmatch(pattern, heading, re.IGNORECASE):
+            raise NonInvoice(kind)
+
     def get(label):
         match = re.search(
             rf"^(?:{label})[ \t]*[:#][ \t]*(.*)$", content, re.IGNORECASE | re.MULTILINE
         )
         return match[1].strip() if match else ""
+
+    if not re.fullmatch(
+        r"(?:tax |commercial )?invoice", heading, re.IGNORECASE
+    ) and not (
+        get("Invoice|Invoice number")
+        and get("Supplier|Vendor")
+        and get("Total|Amount due")
+    ):
+        raise ValueError("Unrecognized document")
 
     def amount(value):
         return value.replace(",", "").strip("$ ")

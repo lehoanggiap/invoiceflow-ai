@@ -699,3 +699,13 @@ aside i {
   border-radius: 8px;
   background: #f7f8fc;
 }
+.event.skipped {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.event.skipped time {
+  flex-shrink: 0;
+}
