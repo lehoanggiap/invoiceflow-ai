@@ -151,3 +151,29 @@ test("QuickBooks sandbox connection, retry and bill link", async ({ page }) => {
   );
   expect(attempts).toBe(1);
 });
+
+test("change limits and approve as manager", async ({ page }) => {
+  await page.goto(process.env.TEST_SERVER!);
+  await page.getByRole("button", { name: "Approval rules" }).click();
+  await expect(page.getByLabel("Auto-approve new invoices")).not.toBeChecked();
+  await page.getByLabel("Auto-approve new invoices").check();
+  await page.getByLabel("Manager above (USD)").fill("400");
+  await expect(page.getByRole("alert")).toContainText("cannot exceed");
+  await page.getByLabel("Manager above (USD)").fill("500");
+  await page.getByLabel("Manager password").fill("ui-test-manager");
+  await page.getByRole("button", { name: "Save rules" }).click();
+  await expect(page.getByText("Approval rules updated")).toBeVisible();
+  const row = page
+    .locator("tbody tr")
+    .filter({ hasText: "Manager approval" })
+    .first();
+  await row.click();
+  await page.getByLabel("Manager password").fill("wrong");
+  await page.getByRole("button", { name: "Approve as manager" }).click();
+  await expect(page.getByRole("alert")).toContainText("manager password");
+  await page.getByLabel("Manager password").fill("ui-test-manager");
+  await page.getByRole("button", { name: "Approve as manager" }).click();
+  await expect(page.getByText("Invoice approved")).toBeVisible();
+  await page.getByRole("button", { name: "Activity" }).click();
+  await expect(page.getByText(/Manager approved/)).toBeVisible();
+});

@@ -724,3 +724,32 @@ aside i {
   color: var(--muted);
   font-size: 13px;
 }
+dialog:has(.policy) {
+  width: min(490px, 95%);
+}
+.policy p {
+  padding: 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.policy .automatic {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-weight: 600;
+  font-size: 14px;
+}
+.policy .automatic input {
+  margin: 0;
+  width: 18px;
+  height: 18px;
+  accent-color: var(--accent);
+}
+@media (max-width: 700px) {
+  .ruleButton span {
+    display: none;
+  }
+  .heading {
+    flex-wrap: wrap;
+  }
+}

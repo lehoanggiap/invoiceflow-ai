@@ -24,6 +24,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, defer
 
 import quickbooks as qb
+from approvals import Policy, Rules, current_rules, require_manager
 from connection import Connection
 from documents import Invoice, NonInvoice, render, sample
 from gmail import CALLBACK
@@ -118,9 +119,21 @@ async def lifespan(app):
         if os.getenv("DEMO", "1") == "1" and not s.scalar(select(Bill.id)):
             seed(s)
         app.state.password = os.getenv("INVOICEFLOW_PASSWORD")
+        app.state.manager_password = os.getenv("INVOICEFLOW_MANAGER_PASSWORD")
+        if (
+            app.state.manager_password
+            and app.state.manager_password == app.state.password
+        ):
+            raise RuntimeError("Use a separate manager password.")
+        if not s.get(Policy, 1):
+            s.add(Policy(id=1, settings=Rules().model_dump()))
         if not app.state.password and (
             s.scalar(select(EmailSource.bill).limit(1))
-            or s.scalar(select(Event.id).where(Event.bill.is_(None)).limit(1))
+            or s.scalar(
+                select(Event.id)
+                .where(Event.bill.is_(None), Event.action.like("Gmail%"))
+                .limit(1)
+            )
         ):
             raise RuntimeError(
                 "Set INVOICEFLOW_PASSWORD for workspaces with Gmail imports."
@@ -222,13 +235,37 @@ def sync():
     return {"queued": True}
 
 
+@app.put("/api/approval-rules")
+def change_rules(request: Request, rules: Rules):
+    require_manager(request)
+    with Session(engine) as s, s.begin():
+        row = s.get(Policy, 1, with_for_update=True)
+        if row.settings["version"] != rules.version:
+            raise HTTPException(409, "Approval rules changed. Refresh before editing.")
+        rules.version += 1
+        row.settings = rules.model_dump()
+        automatic = (
+            f"Auto-approve below ${rules.auto_below}"
+            if rules.automatic
+            else "Auto-approval off"
+        )
+        s.add(
+            Event(
+                action=f"{automatic} · Manager above ${rules.manager_above}",
+                at=datetime.now(UTC).isoformat(),
+                snapshot={"number": "Approval rules", **row.settings},
+            )
+        )
+    return rules
+
+
 def money(v):
     if not re.fullmatch(r"\d{1,10}(?:\.\d{1,2})?", v):
         raise ValueError()
     return Decimal(v)
 
 
-def review(s, b, used=None):
+def review(s, b, used=None, rules=None):
     d = Invoice(**b.data)
     errors = []
     if not identity(d):
@@ -278,6 +315,9 @@ def review(s, b, used=None):
         source=b.source,
         version=b.version,
         issues=errors,
+        manager_required=bool(
+            not b.approved_po and not errors and rules and rules.needs_manager(d)
+        ),
         match=match,
         status="Approved" if b.approved_po else "Needs review" if errors else "Ready",
     )
@@ -286,6 +326,7 @@ def review(s, b, used=None):
 @app.get("/api/dashboard")
 def dashboard():
     with Session(engine) as s:
+        rules = current_rules(s)
         orders = s.scalars(select(Order).order_by(Order.po.desc())).all()
         used = dict(
             s.execute(
@@ -299,6 +340,8 @@ def dashboard():
         postings = {p.invoice_id: p.status() for p in s.scalars(select(qb.Posting))}
         emails = dict(s.execute(select(EmailSource.bill, EmailSource.details)).all())
         return {
+            "rules": rules.model_dump(),
+            "managerConfigured": bool(app.state.manager_password),
             "quickbooks": {
                 "company": company.name if company else None,
                 "realm": company.realm if company else None,
@@ -311,7 +354,7 @@ def dashboard():
             "gmailLabel": connection.label if connection.enabled else None,
             "invoices": [
                 dict(
-                    review(s, b, used),
+                    review(s, b, used, rules),
                     email=emails.get(b.id),
                     posting=postings.get(b.id),
                 )
@@ -398,14 +441,25 @@ def ingest(raw, email=None):
             audit(s, b, ("Gmail import · " if email else "Uploaded · ") + source)
             if email:
                 s.add(EmailSource(bill=b.id, details=email))
+            rules = current_rules(s, lock=True)
+            queued = False
+            if rules.automatic and app.state.manager_password and d.po:
+                s.get(Order, d.po, with_for_update=True)
+                if not review(s, b)["issues"] and rules.can_automate(d):
+                    b.approved_po = d.po
+                    audit(s, b, f"Auto-approved · below ${rules.auto_below}")
+                    queued = app.state.sandbox.queue(s, b)
+            invoice_id = b.id
             s.commit()
         except IntegrityError:
             raise HTTPException(409, "Duplicate invoice for this supplier.")
-        return b.id
+    if queued:
+        app.state.sandbox.post(invoice_id, d.model_dump())
+    return invoice_id
 
 
 @app.put("/api/invoices/{id}")
-def save(id: int, d: Invoice, version: int, approve: bool = False):
+def save(request: Request, id: int, d: Invoice, version: int, approve: bool = False):
     with Session(engine) as s:
         b = s.get(Bill, id)
         if not b:
@@ -418,9 +472,17 @@ def save(id: int, d: Invoice, version: int, approve: bool = False):
         d.currency = d.currency.strip().upper()
         candidate = make_bill(d, b.pdf, b.source)
         candidate.id = id
-        errors = review(s, candidate)["issues"]
-        if approve and errors:
-            raise HTTPException(422, " ".join(errors))
+        action = "Details updated"
+        if approve:
+            rules = current_rules(s, lock=True)
+            s.get(Order, d.po, with_for_update=True)
+            errors = review(s, candidate)["issues"]
+            if errors:
+                raise HTTPException(422, " ".join(errors))
+            action = "Approved"
+            if rules.needs_manager(d):
+                require_manager(request)
+                action = "Manager approved"
         try:
             result = s.execute(
                 update(Bill)
@@ -435,7 +497,7 @@ def save(id: int, d: Invoice, version: int, approve: bool = False):
             if not result.rowcount:
                 raise HTTPException(409, "Refresh to get the latest invoice.")
             s.refresh(b)
-            audit(s, b, "Approved" if approve else "Details updated")
+            audit(s, b, action)
             queued = approve and app.state.sandbox.queue(s, b)
             s.commit()
         except IntegrityError:

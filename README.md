@@ -33,6 +33,10 @@ Open [InvoiceFlow](http://127.0.0.1:8040) → **Upload invoice** for a sample PD
 
 For OpenAI, skip Ollama and set `INVOICE_PROVIDER=openai` and `OPENAI_API_KEY` before startup.
 
+### Approval rules
+
+Set a separate `INVOICEFLOW_MANAGER_PASSWORD` before startup to edit **Approval rules** or approve as a manager. By default, managers must approve amounts above $5,000 and all non-USD invoices. Auto-approval is off. When enabled, it applies only to new USD imports below $500 that pass every check. Both limits are editable.
+
 ### Gmail (optional)
 
 1. Enable the Gmail API and create a [Web application OAuth client](https://developers.google.com/identity/protocols/oauth2/web-server). Register `http://127.0.0.1:8040/api/gmail/callback` as the redirect URI.

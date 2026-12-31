@@ -33,7 +33,14 @@ import {
 } from "lucide-react";
 import "@fontsource-variable/inter";
 type Order = { supplier: string; po: string; total: string; currency: string };
+type Rules = {
+  automatic: boolean;
+  auto_below: string;
+  manager_above: string;
+  version: number;
+};
 type Bill = Order & {
+  manager_required: boolean;
   posting?: { id: string | null; error: string | null; realm: string };
   id: number;
   number: string;
@@ -54,6 +61,8 @@ type Bill = Order & {
   items: { description: string; quantity: number; unit_price: string }[];
 };
 type Data = {
+  rules: Rules;
+  managerConfigured: boolean;
   invoices: Bill[];
   orders: Order[];
   events: {
@@ -165,6 +174,8 @@ function App() {
     [page, P] = useState(0),
     [draft, D] = useState<Bill>(),
     [upload, U] = useState(false),
+    [rules, editRules] = useState<Rules>(),
+    [managerPassword, setManagerPassword] = useState(""),
     [busy, B] = useState(false),
     [error, E] = useState(""),
     [sort, S] = useState("Newest first"),
@@ -176,9 +187,9 @@ function App() {
       .catch((e) => E(e.message));
   }, []);
   useEffect(() => {
-    if (upload || draft) modal.current?.showModal();
+    if (upload || draft || rules) modal.current?.showModal();
     else modal.current?.close();
-  }, [upload, draft]);
+  }, [upload, draft, rules]);
   useEffect(() => {
     if (notice) {
       const t = setTimeout(() => N(""), 3000);
@@ -240,7 +251,7 @@ function App() {
     }
   }
   useEffect(() => {
-    if (changing || !gmail || busy || draft || upload) return;
+    if (changing || !gmail || busy || draft || upload || rules) return;
     const controller = new AbortController();
     const timer = setTimeout(
       () => {
@@ -260,7 +271,7 @@ function App() {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [gmail, busy, draft, upload, changing]);
+  }, [gmail, busy, draft, upload, changing, rules]);
   async function syncMail() {
     if (!data || !gmail) return;
     setSyncError("");
@@ -296,7 +307,32 @@ function App() {
     Q("");
     S("Newest first");
   }
+  async function saveRules() {
+    if (!rules) return;
+    B(true);
+    E("");
+    try {
+      await api("approval-rules", {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Manager-Password": encodeURIComponent(managerPassword),
+        },
+        body: JSON.stringify(rules),
+      });
+      set(await api("dashboard"));
+      close();
+      N("Approval rules updated");
+    } catch (e) {
+      E((e as Error).message);
+    } finally {
+      B(false);
+      setManagerPassword("");
+    }
+  }
   function close() {
+    editRules(undefined);
+    setManagerPassword("");
     U(false);
     D(undefined);
     E("");
@@ -350,7 +386,14 @@ function App() {
               approve,
             {
               method: "PUT",
-              headers: { "Content-Type": "application/json" },
+              headers: {
+                "Content-Type": "application/json",
+                ...(approve && managerNeeded
+                  ? {
+                      "X-Manager-Password": encodeURIComponent(managerPassword),
+                    }
+                  : {}),
+              },
               body: JSON.stringify(draft),
             },
           ),
@@ -391,6 +434,20 @@ function App() {
     setTimeout(() => URL.revokeObjectURL(a.href), 500);
   }
   const locked = draft?.status === "Approved";
+  const managerNeeded =
+    draft &&
+    !locked &&
+    (draft.currency.trim().toUpperCase() !== "USD" ||
+      Number(draft.total) > Number(data.rules.manager_above));
+  const validRules =
+    rules &&
+    [rules.auto_below, rules.manager_above].every((value) =>
+      /^[0-9]{1,10}(?:\.[0-9]{1,2})?$/.test(value),
+    ) &&
+    Number(rules.auto_below) > 0 &&
+    Number(rules.manager_above) > 0 &&
+    (!rules.automatic ||
+      Number(rules.auto_below) <= Number(rules.manager_above));
   return (
     <>
       <header>
@@ -430,6 +487,15 @@ function App() {
           <h1>{tabs[tab]}</h1>
           {!tab && (
             <div>
+              <button
+                aria-label="Approval rules"
+                title="Approval rules"
+                className="ruleButton"
+                onClick={() => editRules(data.rules)}
+              >
+                <SlidersHorizontal />
+                <span>Approval rules</span>
+              </button>
               <button onClick={exportCsv}>
                 <Download />
                 Export
@@ -658,6 +724,9 @@ function App() {
                           >
                             {b.status}
                           </span>
+                          {b.manager_required && (
+                            <small className="posting">Manager approval</small>
+                          )}
                           {b.posting && (
                             <small className="posting">
                               {b.posting.id
@@ -758,12 +827,112 @@ function App() {
       >
         <footer>
           <h2>
-            {upload ? "Upload invoice" : draft?.number || "Invoice details"}
+            {rules
+              ? "Approval rules"
+              : upload
+                ? "Upload invoice"
+                : draft?.number || "Invoice details"}
           </h2>
           <button disabled={busy} aria-label="Close" onClick={close}>
             <X />
           </button>
         </footer>
+        {rules && (
+          <>
+            <fieldset
+              className="policy"
+              disabled={busy || !data.managerConfigured}
+            >
+              <label className="automatic">
+                <input
+                  type="checkbox"
+                  checked={rules.automatic}
+                  onChange={(e) =>
+                    editRules({ ...rules, automatic: e.target.checked })
+                  }
+                />
+                Auto-approve new invoices
+              </label>
+              <div className="fields">
+                <label>
+                  Auto-approve below (USD)
+                  <input
+                    disabled={!rules.automatic}
+                    inputMode="decimal"
+                    value={rules.auto_below}
+                    onChange={(e) =>
+                      editRules({ ...rules, auto_below: e.target.value })
+                    }
+                  />
+                </label>
+                <label>
+                  Manager above (USD)
+                  <input
+                    inputMode="decimal"
+                    value={rules.manager_above}
+                    onChange={(e) =>
+                      editRules({ ...rules, manager_above: e.target.value })
+                    }
+                  />
+                </label>
+              </div>
+              {validRules ? (
+                <p>
+                  {rules.automatic && data.managerConfigured
+                    ? "New uploads and Gmail imports under $" +
+                      rules.auto_below +
+                      " are approved automatically. "
+                    : ""}
+                  A manager approves amounts over ${rules.manager_above} and all
+                  non-USD invoices. Other invoices require manual approval.
+                </p>
+              ) : (
+                <p role="alert">
+                  Use positive amounts with up to two decimals. The automatic
+                  limit cannot exceed the manager limit.
+                </p>
+              )}
+              <p>
+                All checks must pass, including a matching, unused purchase
+                order.{" "}
+                {qb?.company && "Approvals create QuickBooks sandbox bills."}
+              </p>
+              {data.managerConfigured ? (
+                <label>
+                  Manager password
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    value={managerPassword}
+                    onChange={(e) => setManagerPassword(e.target.value)}
+                  />
+                </label>
+              ) : (
+                <p>
+                  Auto-approval is inactive. Set INVOICEFLOW_MANAGER_PASSWORD
+                  and restart to edit these rules or approve as a manager.
+                </p>
+              )}
+            </fieldset>
+            <footer>
+              <button onClick={close} disabled={busy}>
+                Cancel
+              </button>
+              <button
+                className="primary"
+                disabled={
+                  busy ||
+                  !data.managerConfigured ||
+                  !validRules ||
+                  !managerPassword
+                }
+                onClick={saveRules}
+              >
+                Save rules
+              </button>
+            </footer>
+          </>
+        )}
         {upload && (
           <div className="upload">
             <label
@@ -824,6 +993,26 @@ function App() {
                     {new Date(draft.email.received).toLocaleString()} ·{" "}
                     {draft.email.filename || "PDF"}
                   </span>
+                </section>
+              )}
+              {managerNeeded && (
+                <section className="mailinfo">
+                  <strong>Manager approval required</strong>
+                  {data.managerConfigured ? (
+                    <label>
+                      Manager password
+                      <input
+                        type="password"
+                        autoComplete="off"
+                        value={managerPassword}
+                        onChange={(e) => setManagerPassword(e.target.value)}
+                      />
+                    </label>
+                  ) : (
+                    <span>
+                      Set INVOICEFLOW_MANAGER_PASSWORD and restart to approve.
+                    </span>
+                  )}
                 </section>
               )}
               {!!draft.issues.length && (
@@ -985,7 +1174,7 @@ function App() {
               onClick={() => save(true)}
             >
               <Check />
-              Approve invoice
+              {managerNeeded ? "Approve as manager" : "Approve invoice"}
             </button>
           </footer>
         )}

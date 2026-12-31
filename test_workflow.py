@@ -16,6 +16,7 @@ def client(monkeypatch):
     monkeypatch.delenv("QBO_ENCRYPTION_KEY", raising=False)
     monkeypatch.delenv("GMAIL_ENCRYPTION_KEY", raising=False)
     monkeypatch.delenv("INVOICEFLOW_PASSWORD", raising=False)
+    monkeypatch.delenv("INVOICEFLOW_MANAGER_PASSWORD", raising=False)
     schema = "test_" + uuid4().hex
     engine = main.engine
     with engine.begin() as conn:
@@ -656,3 +657,114 @@ def test_quickbooks_sandbox(client, monkeypatch, failure):
             assert len(posts) == 1
     assert client.post("/api/quickbooks/disconnect").status_code == 200
     assert not client.get("/api/dashboard").json()["quickbooks"]["company"]
+
+
+def test_manager_limit_and_policy_version(client, monkeypatch):
+    url = "/api/approval-rules"
+    rules = client.get("/api/dashboard").json()["rules"]
+    assert not rules["automatic"]
+    manager = {"X-Manager-Password": "manager"}
+    assert client.put(url, json=rules, headers=manager).status_code == 403
+    monkeypatch.setattr(main.app.state, "manager_password", "manager")
+    assert client.put(url, json=rules).status_code == 403
+    assert (
+        client.put(
+            url,
+            json={**rules, "automatic": True, "manager_above": "1"},
+            headers=manager,
+        ).status_code
+        == 422
+    )
+    rules["manager_above"] = "1049.99"
+    assert client.put(url, json=rules, headers=manager).status_code == 200
+    assert client.put(url, json=rules, headers=manager).status_code == 409
+    invoice = client.post(
+        "/api/invoices", files={"file": ("invoice.pdf", render(sample(-1)))}
+    ).json()
+    dashboard = client.get("/api/dashboard").json()
+    assert dashboard["rules"]["version"] == 2
+    assert dashboard["events"][1]["number"] == "Approval rules"
+    bill = dashboard["invoices"][0]
+    assert bill["manager_required"]
+    bill["manager_required"] = False
+    path = f"/api/invoices/{invoice}?version=1&approve=true"
+    assert client.put(path, json=bill).status_code == 403
+    assert (
+        client.put(path, json=bill, headers={"X-Manager-Password": "wrong"}).status_code
+        == 403
+    )
+    assert (
+        client.put(path, json={**bill, "total": "1"}, headers=manager).status_code
+        == 422
+    )
+    assert client.put(path, json=bill, headers=manager).status_code == 200
+    assert (
+        client.get("/api/dashboard").json()["events"][0]["action"] == "Manager approved"
+    )
+
+
+@pytest.mark.parametrize("email", [True, False])
+def test_auto_approval_checks_and_posting(client, monkeypatch, email):
+    from unittest.mock import Mock
+
+    from sqlalchemy.orm import Session
+
+    import quickbooks as qb
+
+    monkeypatch.setattr(main.app.state, "manager_password", "manager")
+    rules = client.get("/api/dashboard").json()["rules"]
+    rules.update(automatic=True, auto_below="1100")
+    assert (
+        client.put(
+            "/api/approval-rules", json=rules, headers={"X-Manager-Password": "manager"}
+        ).status_code
+        == 200
+    )
+    post = Mock()
+    monkeypatch.setattr(main.app.state.sandbox, "post", post)
+    with Session(main.engine) as s, s.begin():
+        s.add(qb.Company(id=1, realm="123", name="Test", encrypted=b"test"))
+    d = sample(-1)
+    d.number = "INVALID"
+    d.tax = "1"
+    main.ingest(render(d))
+    assert (
+        client.get("/api/dashboard").json()["invoices"][0]["status"] == "Needs review"
+    )
+    post.assert_not_called()
+    d = sample(-1)
+    if email:
+        invoice = main.ingest(
+            render(d), {"filename": "sample.pdf", "message_id": "abc"}
+        )
+    else:
+        invoice = client.post(
+            "/api/invoices", files={"file": ("sample.pdf", render(d))}
+        ).json()
+    dashboard = client.get("/api/dashboard").json()
+    assert dashboard["invoices"][0]["status"] == "Approved"
+    assert dashboard["invoices"][0]["posting"]["realm"] == "123"
+    assert dashboard["events"][0]["action"].startswith("Auto-approved")
+    post.assert_called_once_with(invoice, d.model_dump())
+    d.number = "REUSED"
+    main.ingest(render(d))
+    assert client.get("/api/dashboard").json()["invoices"][0]["match"] == "In use"
+    post.assert_called_once()
+
+
+def test_approval_boundaries():
+    from approvals import Rules
+
+    rules = Rules(automatic=True)
+    d = sample(-1)
+    d.total = "499.99"
+    assert rules.can_automate(d)
+    d.total = "500"
+    assert not rules.can_automate(d)
+    d.total = "5000"
+    assert not rules.needs_manager(d)
+    d.total = "5000.01"
+    assert rules.needs_manager(d)
+    d.currency = "EUR"
+    d.total = "5"
+    assert rules.needs_manager(d) and not rules.can_automate(d)
