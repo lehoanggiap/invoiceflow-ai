@@ -15,7 +15,7 @@ React connects to FastAPI. Python enforces approval rules, and PostgreSQL stores
 1. Upload PDFs or let InvoiceFlow check a Gmail label every two minutes. Identical files skip AI extraction.
 2. AI classifies each PDF and extracts invoice details in one request. Gmail skips recognized non-invoices and logs them in Activity. Python checks for duplicate invoice numbers, calculation errors and purchase order mismatches.
 3. Reviewers correct discrepancies against the PDF. Approval locks the invoice and prevents purchase order reuse.
-4. Filter invoices and export the results to CSV.
+4. Export filtered invoices to CSV or automatically create bills in a connected QuickBooks sandbox on approval.
 
 ## Local setup
 
@@ -40,3 +40,11 @@ For OpenAI, skip Ollama and set `INVOICE_PROVIDER=openai` and `OPENAI_API_KEY` b
 3. Start one server with `uv run --env-file .env uvicorn main:app --port 8040`. Sign in as `invoiceflow` and click **Connect Gmail**.
 
 Google grants mailbox-wide read access. InvoiceFlow checks all PDFs under the `Invoices` label (override with `GMAIL_LABEL`). OpenAI receives those files if selected. **Disconnect** deletes encrypted tokens and keeps imported invoices.
+
+### QuickBooks Online (US sandbox only)
+
+1. Create an [Intuit sandbox](https://developer.intuit.com/app/developer/qbo/docs/develop/sandboxes/manage-your-sandboxes) and register `http://localhost:8040/api/quickbooks/callback` under Development. Use sample data.
+2. In `.env`, set `QBO_CLIENT_ID`, `QBO_CLIENT_SECRET`, `INVOICEFLOW_PASSWORD`, a separate Fernet key as `QBO_ENCRYPTION_KEY` and `QBO_EXPENSE_ACCOUNT_ID` (an active Expense account’s internal ID).
+3. Run `uv run --env-file .env uvicorn main:app --port 8040`. Open [localhost](http://localhost:8040), sign in as `invoiceflow` and select **Connect QuickBooks**.
+
+For the sample PDF, create a sandbox vendor named **Meridian Office**. Approving INV-4087 creates a $1,050 bill, including $50 tax as a separate expense line. Only new approvals sync. Open an approved invoice to retry a failed posting or view its bill.

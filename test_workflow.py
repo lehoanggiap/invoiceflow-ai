@@ -13,6 +13,7 @@ from providers import Extraction, extract
 def client(monkeypatch):
     monkeypatch.setenv("INVOICE_PROVIDER", "labels")
     monkeypatch.setenv("DEMO", "1")
+    monkeypatch.delenv("QBO_ENCRYPTION_KEY", raising=False)
     monkeypatch.delenv("GMAIL_ENCRYPTION_KEY", raising=False)
     monkeypatch.delenv("INVOICEFLOW_PASSWORD", raising=False)
     schema = "test_" + uuid4().hex
@@ -512,3 +513,146 @@ def test_ai_classification(client, monkeypatch, kind, detail):
     assert response.status_code == 422
     assert detail in response.json()["detail"]
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("failure", ["timeout", "vendor", "duplicate", "lost_response"])
+def test_quickbooks_sandbox(client, monkeypatch, failure):
+    import json
+    from urllib.parse import parse_qs, urlparse
+
+    import httpx
+    from cryptography.fernet import Fernet
+    from sqlalchemy.orm import Session
+
+    import quickbooks as qb
+
+    assert client.post("/api/quickbooks/connect").status_code == 409
+    monkeypatch.setenv("QBO_CLIENT_ID", "dev")
+    monkeypatch.setenv("QBO_CLIENT_SECRET", "secret")
+    monkeypatch.setenv("QBO_EXPENSE_ACCOUNT_ID", "42")
+    monkeypatch.setenv("QBO_ENCRYPTION_KEY", Fernet.generate_key().decode())
+    monkeypatch.delenv("QBO_REDIRECT_URI", raising=False)
+    monkeypatch.setattr(main.app.state, "password", "test")
+    sandbox = qb.Sandbox(main.engine, "test")
+    monkeypatch.setattr(main.app.state, "sandbox", sandbox)
+    client.auth = ("invoiceflow", "test")
+    assert client.post("/api/quickbooks/connect").status_code == 403
+    client.headers["X-InvoiceFlow"] = "1"
+    url = client.post("/api/quickbooks/connect").json()["url"]
+    params = parse_qs(urlparse(url).query)
+    assert params["scope"] == ["com.intuit.quickbooks.accounting"]
+    assert params["redirect_uri"] == ["http://localhost:8040" + qb.CALLBACK]
+    posts = []
+    tokens = []
+    existing = []
+
+    def handle(self, request):
+        if str(request.url) == qb.TOKEN:
+            tokens.append(request.content)
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "token" + str(len(tokens)),
+                    "refresh_token": "refresh" + str(len(tokens)),
+                    "expires_in": 1 if len(tokens) == 1 else 3600,
+                },
+            )
+        assert str(request.url).startswith(
+            "https://sandbox-quickbooks.api.intuit.com/v3/company/123/"
+        )
+        path = request.url.path
+        if path.endswith("/companyinfo/123"):
+            return httpx.Response(
+                200,
+                json={
+                    "CompanyInfo": {"Country": "US", "CompanyName": "Example Sandbox"}
+                },
+            )
+        if path.endswith("/account/42"):
+            return httpx.Response(
+                200, json={"Account": {"AccountType": "Expense", "Active": True}}
+            )
+        assert request.headers["authorization"] == "Bearer token2"
+        if path.endswith("/query"):
+            query = request.url.params["query"]
+            if "FROM Vendor" in query:
+                assert "DisplayName = 'Meridian Office'" in query
+                vendors = (
+                    []
+                    if failure == "vendor"
+                    else [{"Id": "10", "DisplayName": "Meridian Office"}]
+                )
+                return httpx.Response(200, json={"QueryResponse": {"Vendor": vendors}})
+            assert "FROM Bill WHERE DocNumber = 'INV-4087'" in query
+            if failure == "duplicate":
+                return httpx.Response(
+                    200,
+                    json={
+                        "QueryResponse": {
+                            "Bill": [{"Id": "7", "VendorRef": {"value": "10"}}]
+                        }
+                    },
+                )
+            return httpx.Response(200, json={"QueryResponse": {"Bill": existing}})
+        assert path.endswith("/bill") and request.method == "POST"
+        payload = json.loads(request.content)
+        posts.append((request.url.params["requestid"], payload))
+        assert payload["VendorRef"] == {"value": "10"}
+        assert payload["DueDate"] == sample(-1).due
+        assert [line["Amount"] for line in payload["Line"]] == [1000, 50]
+        assert (
+            payload["Line"][0]["AccountBasedExpenseLineDetail"]["AccountRef"]["value"]
+            == "42"
+        )
+        if failure == "lost_response":
+            existing.append(dict(payload, Id="1234"))
+        if len(posts) == 1:
+            raise httpx.ReadTimeout("timeout")
+        return httpx.Response(200, json={"Bill": {"Id": "1234"}})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle)
+    callback = {"state": "bad", "code": "code", "realmId": "123"}
+    assert client.get(qb.CALLBACK, params=callback).status_code == 400
+    callback["state"] = params["state"][0]
+    result = client.get(qb.CALLBACK, params=callback, follow_redirects=False)
+    assert result.headers["location"] == "/"
+    assert client.get(qb.CALLBACK, params=callback).status_code == 400
+    assert (
+        client.get("/api/dashboard").json()["quickbooks"]["company"]
+        == "Example Sandbox"
+    )
+    invoice = client.post(
+        "/api/invoices", files={"file": ("doc.pdf", render(sample(-1)))}
+    ).json()
+    path = f"/api/invoices/{invoice}"
+    retry = path + "/quickbooks"
+    assert client.post(retry).status_code == 409
+    assert (
+        client.put(
+            path + "?version=1&approve=true", json=sample(-1).model_dump()
+        ).status_code
+        == 200
+    )
+    row = client.get("/api/dashboard").json()["invoices"][0]
+    assert row["status"] == "Approved"
+    assert row["posting"]["error"]
+    assert b"refresh_token=refresh1" in tokens[-1]
+    with Session(main.engine) as s:
+        encrypted = s.get(qb.Company, 1).encrypted
+        assert b"refresh2" not in encrypted
+        assert json.loads(sandbox.cipher.decrypt(encrypted))["refresh"] == "refresh2"
+    assert client.post(retry).status_code == 200
+    assert client.post(retry).status_code == 200
+    row = client.get("/api/dashboard").json()["invoices"][0]
+    if failure in ("vendor", "duplicate"):
+        assert not posts
+        assert row["posting"]["error"]
+    else:
+        assert row["posting"]["id"] == "1234"
+        assert not row["posting"]["error"]
+        if failure == "timeout":
+            assert len(posts) == 2 and posts[0] == posts[1]
+        else:
+            assert len(posts) == 1
+    assert client.post("/api/quickbooks/disconnect").status_code == 200
+    assert not client.get("/api/dashboard").json()["quickbooks"]["company"]

@@ -34,6 +34,7 @@ import {
 import "@fontsource-variable/inter";
 type Order = { supplier: string; po: string; total: string; currency: string };
 type Bill = Order & {
+  posting?: { id: string | null; error: string | null; realm: string };
   id: number;
   number: string;
   issued: string;
@@ -63,6 +64,12 @@ type Data = {
     at: string;
   }[];
   provider: string;
+  quickbooks: null | {
+    company: string | null;
+    realm: string | null;
+    expense: string;
+    origin: string;
+  };
   gmailLabel: string | null;
   gmail: null | {
     account: string;
@@ -178,6 +185,34 @@ function App() {
       return () => clearTimeout(t);
     }
   }, [notice]);
+  const qb = data?.quickbooks;
+  const [qbError, setQbError] = useState(() =>
+    new URLSearchParams(location.search).get("quickbooks") === "failed"
+      ? "Connection failed. Check the US sandbox and expense account."
+      : "",
+  );
+  async function changeBooks() {
+    if (!qb) return;
+    if (
+      qb.company &&
+      !confirm(
+        "Disconnect this sandbox? Existing bills and posting history will stay in place.",
+      )
+    )
+      return;
+    change(true);
+    try {
+      const result = await api(
+        "quickbooks/" + (qb.company ? "disconnect" : "connect"),
+        { method: "POST" },
+      );
+      if (qb.company) location.replace("/");
+      else location.assign(result.url);
+    } catch (e) {
+      setQbError((e as Error).message);
+      change(false);
+    }
+  }
   const gmail = data?.gmail;
   const [syncError, setSyncError] = useState(() =>
     new URLSearchParams(location.search).get("gmail") === "failed"
@@ -281,7 +316,16 @@ function App() {
       reset();
       T(0);
       if (!exit) D(next.invoices.find((b) => b.id === id));
-      else N(message);
+      else {
+        const posted = next.invoices.find((b) => b.id === id)?.posting;
+        N(
+          posted?.error
+            ? "Invoice approved · QuickBooks needs attention"
+            : posted?.id
+              ? "Invoice approved · Sandbox bill created"
+              : message,
+        );
+      }
     } catch (e) {
       E((e as Error).message);
     } finally {
@@ -399,6 +443,28 @@ function App() {
         </div>
         {!tab ? (
           <>
+            {qb && (
+              <div className="mailbar">
+                <strong>QuickBooks sandbox</strong>
+                <span role="status">
+                  {qbError ||
+                    (qb.company
+                      ? qb.company + " · Expense account " + qb.expense
+                      : "Create bills on approval")}
+                </span>
+                {!qb.company && location.origin !== qb.origin ? (
+                  <a href={qb.origin}>
+                    Open connection page <ArrowUpRight />
+                  </a>
+                ) : (
+                  <button disabled={changing} onClick={changeBooks}>
+                    {qb.company
+                      ? "Disconnect QuickBooks"
+                      : "Connect QuickBooks"}
+                  </button>
+                )}
+              </div>
+            )}
             {!gmail && data.gmailLabel && (
               <div className="mailbar">
                 <Mail />
@@ -592,6 +658,15 @@ function App() {
                           >
                             {b.status}
                           </span>
+                          {b.posting && (
+                            <small className="posting">
+                              {b.posting.id
+                                ? "Bill #" + b.posting.id
+                                : b.posting.error
+                                  ? "QuickBooks issue"
+                                  : "Posting pending"}
+                            </small>
+                          )}
                         </td>
                         <td>
                           <ChevronRight />
@@ -860,6 +935,45 @@ function App() {
           </div>
         )}
         {error && <p role="alert">{error}</p>}
+        {draft?.posting && locked && (
+          <footer className="qbFooter">
+            <span>
+              {draft.posting.error ||
+                (draft.posting.id
+                  ? "QuickBooks sandbox"
+                  : "Pending sandbox bill")}
+            </span>
+            {draft.posting.id ? (
+              <a
+                href={
+                  "https://sandbox.qbo.intuit.com/app/bill?txnId=" +
+                  encodeURIComponent(draft.posting.id)
+                }
+                target="_blank"
+                rel="noreferrer"
+              >
+                Bill #{draft.posting.id} <ArrowUpRight />
+              </a>
+            ) : qb?.realm === draft.posting.realm ? (
+              <button
+                disabled={busy}
+                onClick={() =>
+                  run(
+                    () =>
+                      api("invoices/" + draft.id + "/quickbooks", {
+                        method: "POST",
+                      }),
+                    "",
+                  )
+                }
+              >
+                Retry QuickBooks
+              </button>
+            ) : (
+              <span>Reconnect the original sandbox.</span>
+            )}
+          </footer>
+        )}
         {draft && !locked && (
           <footer>
             <button disabled={busy} onClick={() => save(false)}>

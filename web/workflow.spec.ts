@@ -103,3 +103,51 @@ test("connect and disconnect Gmail", async ({ page }) => {
   await page.getByRole("button", { name: "Disconnect" }).click();
   await expect(connect).toBeVisible();
 });
+
+test("QuickBooks sandbox connection, retry and bill link", async ({ page }) => {
+  const url = process.env.TEST_SERVER!;
+  let connected = false;
+  let attempts = 0;
+  await page.route("**/api/dashboard", async (route) => {
+    const response = await route.fetch();
+    const data = await response.json();
+    data.quickbooks = {
+      origin: url,
+      realm: connected ? "123" : null,
+      company: connected ? "Sample Company" : null,
+      expense: "42",
+    };
+    if (connected) {
+      data.invoices[0].status = "Approved";
+      data.invoices[0].posting = {
+        realm: "123",
+        error: attempts ? null : "Sandbox request failed.",
+        id: attempts ? "83" : null,
+      };
+    }
+    await route.fulfill({ response, json: data });
+  });
+  await page.route("**/api/quickbooks/connect", async (route) => {
+    expect(route.request().headers()["x-invoiceflow"]).toBe("1");
+    connected = true;
+    await route.fulfill({ json: { url: url + "/?authorized" } });
+  });
+  await page.route("**/api/invoices/*/quickbooks", async (route) => {
+    expect(route.request().method()).toBe("POST");
+    attempts++;
+    await route.fulfill({
+      json: Number(route.request().url().split("/").at(-2)),
+    });
+  });
+  await page.goto(url);
+  await page.getByRole("button", { name: "Connect QuickBooks" }).click();
+  await expect(page.getByText(/Sample Company/)).toBeVisible();
+  await page.getByText("QuickBooks issue").click();
+  await expect(page.getByText("Sandbox request failed.")).toBeVisible();
+  await page.getByRole("button", { name: "Retry QuickBooks" }).click();
+  await expect(page.getByRole("link", { name: "Bill #83" })).toHaveAttribute(
+    "href",
+    "https://sandbox.qbo.intuit.com/app/bill?txnId=83",
+  );
+  expect(attempts).toBe(1);
+});

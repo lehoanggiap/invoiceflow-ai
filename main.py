@@ -23,6 +23,7 @@ from sqlalchemy import (
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, defer
 
+import quickbooks as qb
 from connection import Connection
 from documents import Invoice, NonInvoice, render, sample
 from gmail import CALLBACK
@@ -124,6 +125,7 @@ async def lifespan(app):
             raise RuntimeError(
                 "Set INVOICEFLOW_PASSWORD for workspaces with Gmail imports."
             )
+    app.state.sandbox = qb.Sandbox(engine, app.state.password)
     connection = Connection(engine, ingest, app.state.password)
     app.state.connection = connection
     try:
@@ -138,7 +140,7 @@ app = FastAPI(lifespan=lifespan)
 
 @app.middleware("http")
 async def authenticate(request, call_next):
-    if request.url.path == CALLBACK:
+    if request.url.path in (CALLBACK, qb.CALLBACK):
         request.state.oauth = request.query_params
         request.scope["query_string"] = b""
     password = app.state.password
@@ -160,6 +162,34 @@ async def authenticate(request, call_next):
     if password:
         response.headers["Cache-Control"] = "no-store"
     return response
+
+
+@app.post("/api/quickbooks/connect")
+def connect_quickbooks(response: Response):
+    return app.state.sandbox.begin(response)
+
+
+@app.get(qb.CALLBACK)
+def quickbooks_callback(request: Request):
+    return app.state.sandbox.finish(
+        request.state.oauth, request.cookies.get("qbo_login", "")
+    )
+
+
+@app.post("/api/quickbooks/disconnect")
+def disconnect_quickbooks():
+    return app.state.sandbox.disconnect()
+
+
+@app.post("/api/invoices/{id}/quickbooks")
+def retry_quickbooks(id: int):
+    with Session(engine) as s:
+        bill = s.get(Bill, id, options=[defer(Bill.pdf)])
+        if not bill or not bill.approved_po:
+            raise HTTPException(409, "Approve the invoice first.")
+        data = bill.data
+    app.state.sandbox.post(id, data)
+    return id
 
 
 @app.post("/api/gmail/connect")
@@ -264,12 +294,27 @@ def dashboard():
         )
         connection = app.state.connection
         inbox = connection.inbox
+        company = s.get(qb.Company, 1)
+        sandbox = app.state.sandbox
+        postings = {p.invoice_id: p.status() for p in s.scalars(select(qb.Posting))}
         emails = dict(s.execute(select(EmailSource.bill, EmailSource.details)).all())
         return {
+            "quickbooks": {
+                "company": company.name if company else None,
+                "realm": company.realm if company else None,
+                "expense": sandbox.expense,
+                "origin": sandbox.redirect.removesuffix(qb.CALLBACK),
+            }
+            if sandbox.enabled
+            else None,
             "gmail": dict(inbox.status) if inbox else None,
             "gmailLabel": connection.label if connection.enabled else None,
             "invoices": [
-                dict(review(s, b, used), email=emails.get(b.id))
+                dict(
+                    review(s, b, used),
+                    email=emails.get(b.id),
+                    posting=postings.get(b.id),
+                )
                 for b in s.scalars(
                     select(Bill).options(defer(Bill.pdf)).order_by(Bill.id.desc())
                 )
@@ -391,12 +436,15 @@ def save(id: int, d: Invoice, version: int, approve: bool = False):
                 raise HTTPException(409, "Refresh to get the latest invoice.")
             s.refresh(b)
             audit(s, b, "Approved" if approve else "Details updated")
+            queued = approve and app.state.sandbox.queue(s, b)
             s.commit()
         except IntegrityError:
             raise HTTPException(
                 409, "Duplicate invoice or purchase order already used."
             )
-        return id
+    if queued:
+        app.state.sandbox.post(id, candidate.data)
+    return id
 
 
 if Path("web/dist").exists():

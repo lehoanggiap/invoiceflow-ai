@@ -709,3 +709,18 @@ aside i {
 .event.skipped time {
   flex-shrink: 0;
 }
+.posting {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.qbFooter {
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.qbFooter span {
+  flex: 1 1 210px;
+  color: var(--muted);
+  font-size: 13px;
+}
