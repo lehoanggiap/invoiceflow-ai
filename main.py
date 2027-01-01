@@ -190,6 +190,8 @@ app = FastAPI(lifespan=lifespan)
 
 @app.middleware("http")
 async def authenticate(request, call_next):
+    if request.url.path == "/healthz":
+        return await call_next(request)
     if request.url.path in (CALLBACK, qb.CALLBACK):
         request.state.oauth = request.query_params
         request.scope["query_string"] = b""
@@ -212,6 +214,13 @@ async def authenticate(request, call_next):
     if password:
         response.headers["Cache-Control"] = "no-store"
     return response
+
+
+@app.get("/healthz", include_in_schema=False)
+def health():
+    with engine.connect() as conn:
+        conn.execute(select(1))
+    return {"status": "ok"}
 
 
 @app.post("/api/quickbooks/connect")

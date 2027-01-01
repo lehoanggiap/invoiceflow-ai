@@ -1,0 +1,14 @@
+**
+!pyproject.toml
+!uv.lock
+!*.py
+test_*.py
+benchmark.py
+!web/
+web/**
+!web/package*.json
+!web/tsconfig*.json
+!web/index.html
+!web/vite.config.ts
+!web/src/**
+!web/public/**

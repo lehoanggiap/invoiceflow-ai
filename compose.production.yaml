@@ -1,0 +1,16 @@
+name: invoiceflow-production
+
+services:
+  app:
+    image: invoiceflow-app:${RELEASE:-local}
+    restart: unless-stopped
+    environment:
+      DEMO: "0"
+      INVOICEFLOW_PASSWORD: ${INVOICEFLOW_PASSWORD:?Set the app password}
+      INVOICEFLOW_MANAGER_PASSWORD: ${INVOICEFLOW_MANAGER_PASSWORD:?Set a separate manager password}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set the database password}
+  db:
+    restart: unless-stopped
+    ports: !reset []
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set the database password}

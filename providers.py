@@ -52,7 +52,7 @@ class QwenAdapter:
         schema = Extraction.model_json_schema()
         model = os.getenv("QWEN_MODEL", "qwen3-vl:4b-instruct")
         response = httpx.post(
-            "http://127.0.0.1:11434/api/chat",
+            os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/") + "/api/chat",
             trust_env=False,
             timeout=180,
             json={

@@ -9,3 +9,10 @@ portfolio/InvoiceFlow.html
 client_secret*.json
 credentials.json
 token.json
+.terraform/
+*.tfstate*
+*.tfvars
+*.tfplan
+.env.*
+deploy/*.key
+deploy/*.token
