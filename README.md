@@ -37,6 +37,12 @@ For OpenAI, skip Ollama and set `INVOICE_PROVIDER=openai` and `OPENAI_API_KEY` b
 
 Set a separate `INVOICEFLOW_MANAGER_PASSWORD` before startup to edit **Approval rules** or approve as a manager. By default, managers must approve amounts above $5,000 and all non-USD invoices. Auto-approval is off. When enabled, it applies only to new USD imports below $500 that pass every check. Both limits are editable.
 
+### Email notifications (optional)
+
+Notifications are off by default. Set `NOTIFICATION_MODE=preview` before startup, upload an invoice and expand **Email preview**. Accounting gets discrepancies and standard approvals. Managers get invoices requiring their approval. Each email links to the invoice without attaching the PDF.
+
+For delivery, set `NOTIFICATION_MODE=smtp`, `SMTP_HOST`, `SMTP_FROM`, `ACCOUNTING_EMAIL`, `MANAGER_EMAIL` and `INVOICEFLOW_URL` in your private `.env`. Use `SMTP_USER` and `SMTP_PASSWORD` for authentication. The worker requires STARTTLS and defaults to port 587 (`SMTP_PORT`). Start with `uv run --env-file .env uvicorn main:app --port 8040`. After three failed attempts, open the invoice and select **Retry email**.
+
 ### Gmail (optional)
 
 1. Enable the Gmail API and create a [Web application OAuth client](https://developers.google.com/identity/protocols/oauth2/web-server). Register `http://127.0.0.1:8040/api/gmail/callback` as the redirect URI.

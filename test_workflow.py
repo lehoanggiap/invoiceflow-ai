@@ -13,6 +13,7 @@ from providers import Extraction, extract
 def client(monkeypatch):
     monkeypatch.setenv("INVOICE_PROVIDER", "labels")
     monkeypatch.setenv("DEMO", "1")
+    monkeypatch.setenv("NOTIFICATION_MODE", "off")
     monkeypatch.delenv("QBO_ENCRYPTION_KEY", raising=False)
     monkeypatch.delenv("GMAIL_ENCRYPTION_KEY", raising=False)
     monkeypatch.delenv("INVOICEFLOW_PASSWORD", raising=False)
@@ -768,3 +769,168 @@ def test_approval_boundaries():
     d.currency = "EUR"
     d.total = "5"
     assert rules.needs_manager(d) and not rules.can_automate(d)
+
+
+@pytest.fixture
+def mailer(client, monkeypatch):
+    from notifications import Notifications
+
+    for key, value in {
+        "NOTIFICATION_MODE": "smtp",
+        "SMTP_FROM": "alerts@example.test",
+        "SMTP_HOST": "localhost",
+        "SMTP_USER": "test",
+        "SMTP_PASSWORD": "example",
+        "ACCOUNTING_EMAIL": "ap@example.test",
+        "MANAGER_EMAIL": "manager@example.test",
+        "INVOICEFLOW_URL": "https://review.example.test",
+    }.items():
+        monkeypatch.setenv(key, value)
+    mail = Notifications(main.engine, main.lookup_invoice)
+    monkeypatch.setattr(main.app.state, "mail", mail)
+    return mail
+
+
+def test_notification_routes(client, mailer, monkeypatch):
+    import smtplib
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    smtp = Mock()
+    monkeypatch.setattr(smtplib, "SMTP", lambda *a, **kw: nullcontext(smtp))
+    d = sample(-1)
+    d.tax = "0"
+    invoice = main.ingest(render(d), {"message_id": "m", "filename": "invoice.pdf"})
+    assert mailer.deliver_one()
+    smtp.starttls.assert_called_once()
+    smtp.login.assert_called_once_with("test", "example")
+    message = smtp.send_message.call_args.args[0]
+    assert str(message["To"]) == "ap@example.test"
+    assert "Review required" in message["Subject"]
+    assert "Line items plus tax" in message.get_content()
+    assert f"https://review.example.test/?invoice={invoice}" in message.get_content()
+    assert not list(message.iter_attachments())
+    path = f"/api/invoices/{invoice}"
+    assert client.put(path + "?version=1", json=d.model_dump()).status_code == 200
+    assert not mailer.deliver_one()
+    d.tax = "50.00"
+    assert client.put(path + "?version=2", json=d.model_dump()).status_code == 200
+    assert mailer.deliver_one()
+    assert "Approval required" in smtp.send_message.call_args.args[0]["Subject"]
+    monkeypatch.setattr(main.app.state, "manager_password", "manager")
+    rules = client.get("/api/dashboard").json()["rules"]
+    rules.update(manager_above="1000")
+    assert (
+        client.put(
+            "/api/approval-rules", json=rules, headers={"X-Manager-Password": "manager"}
+        ).status_code
+        == 200
+    )
+    assert mailer.deliver_one()
+    msg = smtp.send_message.call_args.args[0]
+    assert str(msg["To"]) == "manager@example.test"
+    assert "Manager approval required" in msg["Subject"]
+    assert not mailer.deliver_one()
+    assert smtp.send_message.call_count == 3
+
+
+def test_notification_retries(client, mailer, monkeypatch):
+    from datetime import UTC, datetime
+    from unittest.mock import Mock
+
+    from sqlalchemy.orm import Session
+
+    from notifications import Notification, Notifications
+
+    invoice = main.ingest(render(sample(-1)))
+    send = Mock(side_effect=OSError("offline"))
+    monkeypatch.setattr(mailer, "send", send)
+    for i in range(3):
+        if i:
+            with Session(main.engine) as s, s.begin():
+                s.get(Notification, invoice).due = datetime.now(UTC)
+        assert mailer.deliver_one()
+        assert not mailer.deliver_one()
+    assert len({str(c.args[0]["Message-ID"]) for c in send.call_args_list}) == 1
+    assert (
+        client.get("/api/dashboard").json()["invoices"][0]["notification"]["state"]
+        == "failed"
+    )
+    path = f"/api/invoices/{invoice}/retry-email"
+    assert client.post(path).status_code == 200
+    assert client.post(path).status_code == 409
+    restarted = Notifications(main.engine, main.lookup_invoice)
+    monkeypatch.setattr(restarted, "send", Mock())
+    assert restarted.deliver_one()
+    assert (
+        client.get("/api/dashboard").json()["invoices"][0]["notification"]["state"]
+        == "sent"
+    )
+
+
+def test_no_email_after_approval(client, mailer, monkeypatch):
+    monkeypatch.setattr(mailer, "send", lambda *_: pytest.fail("unexpected message"))
+    d = sample(-1)
+    invoice = main.ingest(render(d))
+    assert (
+        client.put(
+            f"/api/invoices/{invoice}?version=1&approve=true", json=d.model_dump()
+        ).status_code
+        == 200
+    )
+    assert not mailer.deliver_one()
+
+
+def test_auto_approval_and_rollback_no_mail(client, mailer, monkeypatch):
+    from sqlalchemy.orm import Session
+
+    from notifications import Notification
+
+    monkeypatch.setattr(main.app.state, "manager_password", "manager")
+    rules = client.get("/api/dashboard").json()["rules"]
+    rules.update(automatic=True, auto_below="1200")
+    assert (
+        client.put(
+            "/api/approval-rules", json=rules, headers={"X-Manager-Password": "manager"}
+        ).status_code
+        == 200
+    )
+    main.ingest(render(sample(-1)))
+    with Session(main.engine) as s:
+        bill = s.get(main.Bill, 1)
+        info = main.review(s, bill)
+        info["status"] = "Ready"
+        mailer.queue(s, info)
+        s.flush()
+        s.rollback()
+    with Session(main.engine) as s:
+        assert not s.query(Notification).count()
+
+
+def test_preview_cannot_send_and_worker_resumes(client, mailer, monkeypatch):
+    from threading import Event
+
+    from notifications import Notifications
+
+    invoice = main.ingest(render(sample(-1)))
+    monkeypatch.setenv("NOTIFICATION_MODE", "preview")
+    preview = Notifications(main.engine, main.lookup_invoice)
+    monkeypatch.setattr(
+        preview, "send", lambda *_: pytest.fail("preview attempted delivery")
+    )
+    assert not preview.deliver_one()
+    main.app.state.mail = preview
+    row = client.get("/api/dashboard").json()["invoices"][0]
+    assert row["notification"]["state"] == "preview"
+    assert row["notification"]["to"] == "ap@example.test"
+    assert f"?invoice={invoice}" in row["notification"]["body"]
+    delivered = Event()
+    monkeypatch.setattr(mailer, "send", lambda msg: delivered.set())
+    mailer.worker.start()
+    try:
+        assert delivered.wait(3)
+    finally:
+        mailer.stop.set()
+        mailer.worker.join(3)
+    assert not mailer.worker.is_alive()
+    assert not mailer.deliver_one()

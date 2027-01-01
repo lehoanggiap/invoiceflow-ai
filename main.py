@@ -29,6 +29,7 @@ from connection import Connection
 from documents import Invoice, NonInvoice, render, sample
 from gmail import CALLBACK
 from inbox import Base, EmailSource, init_database
+from notifications import Notification, Notifications
 from providers import extract, provider
 
 engine = create_engine(
@@ -139,13 +140,20 @@ async def lifespan(app):
                 "Set INVOICEFLOW_PASSWORD for workspaces with Gmail imports."
             )
     app.state.sandbox = qb.Sandbox(engine, app.state.password)
+    mail = Notifications(engine, lookup_invoice)
+    app.state.mail = mail
     connection = Connection(engine, ingest, app.state.password)
     app.state.connection = connection
+    if mail.mode == "smtp":
+        mail.worker.start()
     try:
         yield
     finally:
+        mail.stop.set()
         if connection.inbox:
             connection.inbox.close()
+        if mail.worker.is_alive():
+            mail.worker.join()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -244,6 +252,15 @@ def change_rules(request: Request, rules: Rules):
             raise HTTPException(409, "Approval rules changed. Refresh before editing.")
         rules.version += 1
         row.settings = rules.model_dump()
+        mail = app.state.mail
+        if mail.mode != "off":
+            for bill in s.scalars(
+                select(Bill)
+                .join(Notification, Notification.invoice_id == Bill.id)
+                .options(defer(Bill.pdf))
+                .where(Bill.approved_po.is_(None))
+            ):
+                mail.queue(s, review(s, bill, rules=rules))
         automatic = (
             f"Auto-approve below ${rules.auto_below}"
             if rules.automatic
@@ -323,6 +340,25 @@ def review(s, b, used=None, rules=None):
     )
 
 
+def lookup_invoice(s, invoice_id):
+    bill = s.get(Bill, invoice_id, options=[defer(Bill.pdf)])
+    return review(s, bill, rules=current_rules(s)) if bill else None
+
+
+@app.post("/api/invoices/{id}/retry-email")
+def retry_email(id: int):
+    if app.state.mail.mode != "smtp":
+        raise HTTPException(409, "Email delivery is disabled.")
+    with Session(engine) as s, s.begin():
+        job = s.get(Notification, id, with_for_update=True)
+        if not job or job.state != "failed":
+            raise HTTPException(409, "No failed email to retry.")
+        job.attempts = 0
+        job.state = "pending"
+        job.due = datetime.now(UTC)
+    return id
+
+
 @app.get("/api/dashboard")
 def dashboard():
     with Session(engine) as s:
@@ -339,6 +375,22 @@ def dashboard():
         sandbox = app.state.sandbox
         postings = {p.invoice_id: p.status() for p in s.scalars(select(qb.Posting))}
         emails = dict(s.execute(select(EmailSource.bill, EmailSource.details)).all())
+        mail = app.state.mail
+        alerts = (
+            {n.invoice_id: n for n in s.scalars(select(Notification))}
+            if mail.mode != "off"
+            else {}
+        )
+
+        def invoice_row(b):
+            invoice = review(s, b, used, rules)
+            return dict(
+                invoice,
+                email=emails.get(b.id),
+                posting=postings.get(b.id),
+                notification=mail.status(alerts.get(b.id), invoice),
+            )
+
         return {
             "rules": rules.model_dump(),
             "managerConfigured": bool(app.state.manager_password),
@@ -353,11 +405,7 @@ def dashboard():
             "gmail": dict(inbox.status) if inbox else None,
             "gmailLabel": connection.label if connection.enabled else None,
             "invoices": [
-                dict(
-                    review(s, b, used, rules),
-                    email=emails.get(b.id),
-                    posting=postings.get(b.id),
-                )
+                invoice_row(b)
                 for b in s.scalars(
                     select(Bill).options(defer(Bill.pdf)).order_by(Bill.id.desc())
                 )
@@ -449,6 +497,8 @@ def ingest(raw, email=None):
                     b.approved_po = d.po
                     audit(s, b, f"Auto-approved · below ${rules.auto_below}")
                     queued = app.state.sandbox.queue(s, b)
+            if not b.approved_po and app.state.mail.mode != "off":
+                app.state.mail.queue(s, review(s, b, rules=rules))
             invoice_id = b.id
             s.commit()
         except IntegrityError:
@@ -473,8 +523,8 @@ def save(request: Request, id: int, d: Invoice, version: int, approve: bool = Fa
         candidate = make_bill(d, b.pdf, b.source)
         candidate.id = id
         action = "Details updated"
+        rules = current_rules(s, lock=True)
         if approve:
-            rules = current_rules(s, lock=True)
             s.get(Order, d.po, with_for_update=True)
             errors = review(s, candidate)["issues"]
             if errors:
@@ -498,6 +548,8 @@ def save(request: Request, id: int, d: Invoice, version: int, approve: bool = Fa
                 raise HTTPException(409, "Refresh to get the latest invoice.")
             s.refresh(b)
             audit(s, b, action)
+            if app.state.mail.mode != "off":
+                app.state.mail.queue(s, review(s, b, rules=rules))
             queued = approve and app.state.sandbox.queue(s, b)
             s.commit()
         except IntegrityError:

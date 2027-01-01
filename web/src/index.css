@@ -753,3 +753,31 @@ dialog:has(.policy) {
     flex-wrap: wrap;
   }
 }
+.mailPreview {
+  margin-top: 16px;
+  padding: 12px;
+  background: #f7f8fc;
+  border-radius: 8px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.mailPreview summary {
+  cursor: pointer;
+  color: var(--accent);
+  font-weight: 600;
+}
+.mailPreview svg {
+  vertical-align: middle;
+  margin-right: 6px;
+}
+.mailPreview span {
+  display: block;
+  margin: 14px 0 6px;
+  color: var(--muted);
+}
+.mailPreview pre {
+  font: inherit;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  margin-bottom: 0;
+}

@@ -177,3 +177,27 @@ test("change limits and approve as manager", async ({ page }) => {
   await page.getByRole("button", { name: "Activity" }).click();
   await expect(page.getByText(/Manager approved/)).toBeVisible();
 });
+
+test("preview a review email and follow its invoice link", async ({
+  page,
+  request,
+}) => {
+  const url = process.env.TEST_SERVER!;
+  const invoices = (await (await request.get(url + "/api/dashboard")).json())
+    .invoices;
+  const bill = invoices.find(
+    (b: { status: string }) => b.status === "Needs review",
+  );
+  const save = await request.put(
+    url + "/api/invoices/" + bill.id + "?version=" + bill.version,
+    { data: bill },
+  );
+  expect(save.ok()).toBeTruthy();
+  const link = url + "/?invoice=" + bill.id;
+  await page.goto(link);
+  await expect(page.getByRole("heading", { name: bill.number })).toBeVisible();
+  await page.getByText("Email preview · Not sent").click();
+  await expect(page.getByText("To review@example.test")).toBeVisible();
+  await expect(page.locator(".mailPreview pre")).toContainText(link);
+  await expect(page.locator(".mailPreview pre")).toContainText(bill.issues[0]);
+});

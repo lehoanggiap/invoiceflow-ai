@@ -39,7 +39,15 @@ type Rules = {
   manager_above: string;
   version: number;
 };
+type AlertMail = {
+  state: "preview" | "pending" | "sent" | "failed" | "retrying";
+  route: string;
+  to?: string;
+  subject?: string;
+  body?: string;
+};
 type Bill = Order & {
+  notification?: AlertMail;
   manager_required: boolean;
   posting?: { id: string | null; error: string | null; realm: string };
   id: number;
@@ -183,7 +191,16 @@ function App() {
   const modal = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     api("dashboard")
-      .then(set)
+      .then((next: Data) => {
+        set(next);
+        const id = new URLSearchParams(location.search).get("invoice");
+        if (id) {
+          const invoice = next.invoices.find((b) => String(b.id) === id);
+          if (invoice) D(invoice);
+          else N("Invoice not found");
+          history.replaceState(null, "", location.pathname);
+        }
+      })
       .catch((e) => E(e.message));
   }, []);
   useEffect(() => {
@@ -281,6 +298,45 @@ function App() {
     } catch (e) {
       setSyncError((e as Error).message);
       set(data);
+    }
+  }
+  const mail = data?.invoices.find((b) => b.id === draft?.id)?.notification;
+  const waiting = data?.invoices.some(
+    (b) =>
+      b.notification?.state === "pending" ||
+      b.notification?.state === "retrying",
+  );
+  useEffect(() => {
+    if (!waiting || busy) return;
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () => {
+        api("dashboard", { signal: controller.signal })
+          .then(set)
+          .catch(() => {
+            if (!controller.signal.aborted)
+              N("Refresh to check email delivery");
+          });
+      },
+      data?.invoices.some((b) => b.notification?.state === "pending")
+        ? 6000
+        : 30000,
+    );
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [data, waiting, busy]);
+  async function retryEmail(id: number) {
+    B(true);
+    E("");
+    try {
+      await api("invoices/" + id + "/retry-email", { method: "POST" });
+      set(await api("dashboard"));
+    } catch (e) {
+      E((e as Error).message);
+    } finally {
+      B(false);
     }
   }
   if (!data) return <main>{error || "Loading invoices…"}</main>;
@@ -727,6 +783,9 @@ function App() {
                           {b.manager_required && (
                             <small className="posting">Manager approval</small>
                           )}
+                          {b.notification?.state === "failed" && (
+                            <small className="posting">Email failed</small>
+                          )}
                           {b.posting && (
                             <small className="posting">
                               {b.posting.id
@@ -982,6 +1041,43 @@ function App() {
                   PDF <ArrowUpRight />
                 </a>
               </div>
+              {mail &&
+                (mail.state === "preview" ? (
+                  <details className="mailPreview">
+                    <summary>
+                      <Mail />
+                      Email preview · Not sent
+                    </summary>
+                    <span>To {mail.to}</span>
+                    <strong>{mail.subject}</strong>
+                    <pre>{mail.body}</pre>
+                  </details>
+                ) : (
+                  <section className="mailinfo">
+                    <strong>
+                      <Mail />
+                      {mail.route}
+                    </strong>
+                    <span role="status">
+                      {
+                        {
+                          pending: "Email queued",
+                          retrying: "Delivery delayed · retry scheduled",
+                          sent: "Email sent",
+                          failed: "Email failed after three attempts",
+                        }[mail.state]
+                      }
+                    </span>
+                    {mail.state === "failed" && (
+                      <button
+                        type="button"
+                        onClick={() => retryEmail(draft.id)}
+                      >
+                        Retry email
+                      </button>
+                    )}
+                  </section>
+                ))}
               {draft.email && (
                 <section className="mailinfo">
                   <strong>
