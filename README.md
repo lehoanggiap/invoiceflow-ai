@@ -13,8 +13,8 @@ React connects to FastAPI. Python enforces approval rules, and PostgreSQL stores
 ![Invoice review and approval workflow](portfolio/InvoiceFlow.png)
 
 1. Upload PDFs or let InvoiceFlow check a Gmail label every two minutes. Identical files skip AI extraction.
-2. AI classifies each PDF and extracts invoice details in one request. Gmail skips recognized non-invoices and logs them in Activity. Python checks for duplicate invoice numbers, calculation errors and purchase order mismatches.
-3. Reviewers correct discrepancies against the PDF. Approval locks the invoice and prevents purchase order reuse.
+2. AI classifies each PDF and extracts invoice details. Python checks for duplicates and calculation errors, then matches invoice lines against the purchase order and recorded deliveries.
+3. Record partial deliveries under **Purchase orders**. If a supplier invoices four units and only three arrived, approval stays blocked until the fourth arrives. Each order supports one approved invoice.
 4. Export filtered invoices to CSV or automatically create bills in a connected QuickBooks sandbox on approval.
 
 ## Local setup

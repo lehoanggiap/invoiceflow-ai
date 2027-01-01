@@ -781,3 +781,24 @@ dialog:has(.policy) {
   white-space: pre-wrap;
   margin-bottom: 0;
 }
+dialog:has(.receiving) {
+  width: min(560px, 96%);
+}
+.receiptButton {
+  color: var(--accent);
+}
+.receiptLine {
+  padding: 14px 0;
+  border-bottom: 1px solid var(--border);
+  line-height: 1.6;
+  font-size: 13px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.receiptLine label {
+  flex: 0 0 100px;
+}
+.receiving > label {
+  display: block;
+  margin-top: 16px;
+}

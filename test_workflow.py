@@ -934,3 +934,118 @@ def test_preview_cannot_send_and_worker_resumes(client, mailer, monkeypatch):
         mailer.worker.join(3)
     assert not mailer.worker.is_alive()
     assert not mailer.deliver_one()
+
+
+def test_three_way_matching(client, mailer):
+    doc = sample(10)
+
+    def current():
+        return next(
+            b
+            for b in client.get("/api/dashboard").json()["invoices"]
+            if b["po"] == doc.po
+        )
+
+    b = current()
+    path = f"/api/invoices/{b['id']}?version=1&approve=true"
+    receive = f"/api/orders/{doc.po}/receipts"
+    assert b["status"] == "Needs review"
+    assert client.put(path, json=b).status_code == 422
+
+    def deliver(ref, n):
+        return client.post(receive, json={"reference": ref, "quantities": [n]})
+
+    assert deliver("first", 1).json()["received"] == [1]
+    assert deliver("FIRST", 1).status_code == 422
+    for n in (3, -1, 0, 1.2):
+        assert deliver("other", n).status_code == 422
+    assert current()["notification"]["route"] == "Review required"
+    assert client.put(path, json=b).status_code == 422
+    assert deliver("next", 2).json()["received"] == [3]
+    assert current()["status"] == "Ready"
+    assert current()["notification"]["route"] == "Approval required"
+    wrong = doc.model_copy(deep=True)
+    wrong.items[0].quantity = 1
+    wrong.items[0].unit_price = "2040.00"
+    assert client.put(path, json=wrong.model_dump()).status_code == 422
+    assert client.put(path, json=b).status_code == 200
+    assert deliver("late", 1).status_code == 409
+
+
+def test_concurrent_last_receipt(client):
+    from concurrent.futures import ThreadPoolExecutor
+
+    po = sample(3).po
+
+    def submit(reference):
+        return client.post(
+            f"/api/orders/{po}/receipts",
+            json={"reference": reference, "quantities": [1]},
+        ).status_code
+
+    with ThreadPoolExecutor(2) as pool:
+        assert sorted(pool.map(submit, ["a", "b"])) == [201, 422]
+    order = next(
+        o for o in client.get("/api/dashboard").json()["orders"] if o["po"] == po
+    )
+    assert order["received"] == [4]
+
+
+def test_incomplete_delivery_blocks_auto_approval(client, monkeypatch):
+    from sqlalchemy import delete
+    from sqlalchemy.orm import Session
+
+    from receiving import Receipt
+
+    with Session(main.engine) as s, s.begin():
+        s.execute(delete(Receipt).where(Receipt.po == sample(-1).po))
+    monkeypatch.setattr(main.app.state, "manager_password", "test")
+    rules = client.get("/api/dashboard").json()["rules"]
+    rules.update(automatic=True, auto_below="1200")
+    assert (
+        client.put(
+            "/api/approval-rules", json=rules, headers={"X-Manager-Password": "test"}
+        ).status_code
+        == 200
+    )
+    main.ingest(render(sample(-1)))
+    first = client.get("/api/dashboard").json()["invoices"][0]
+    assert first["status"] == "Needs review"
+    assert "Received 0 of 4" in first["issues"][0]
+    assert first["posting"] is None
+
+
+def test_multiple_receipt_lines():
+    from documents import Item
+    from receiving import Delivery, Order, compare, record
+
+    invoice = sample(-1)
+    invoice.items.append(Item(description="Paper", quantity=2, unit_price="10.00"))
+    order = Order(po=invoice.po, data=invoice.model_dump(include={"items"}))
+    record(order, Delivery(reference="A", quantities=[4, 1]))
+    assert compare(order, invoice) == ["Paper · Received 1 of 2 ordered."]
+    record(order, Delivery(reference="B", quantities=[0, 1]))
+    invoice.items.reverse()
+    invoice.items[0].description = " PAPER "
+    assert not compare(order, invoice)
+    invoice.items[0].description = "Pens"
+    assert compare(order, invoice)
+    assert compare(Order(data={}), invoice)
+
+
+def test_upgrade_sample_receipts(client):
+    from sqlalchemy.orm import Session
+
+    po = sample(3).po
+    with Session(main.engine) as s, s.begin():
+        order = s.get(main.Order, po)
+        for receipt in order.receipts:
+            s.delete(receipt)
+        order.data = {k: v for k, v in order.data.items() if k != "items"}
+        s.add(main.Order(po="OTHER", data={"po": "OTHER"}))
+    for _ in range(2):
+        with Session(main.engine) as s, s.begin():
+            main.upgrade_samples(s)
+    with Session(main.engine) as s:
+        assert s.get(main.Order, po).received() == [3]
+        assert s.get(main.Order, "OTHER").data == {"po": "OTHER"}

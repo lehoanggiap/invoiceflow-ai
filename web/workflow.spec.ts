@@ -201,3 +201,25 @@ test("preview a review email and follow its invoice link", async ({
   await expect(page.locator(".mailPreview pre")).toContainText(link);
   await expect(page.locator(".mailPreview pre")).toContainText(bill.issues[0]);
 });
+
+test("receive the final unit and release a matching invoice for review", async ({
+  page,
+}) => {
+  await page.goto(process.env.TEST_SERVER!);
+  await page.getByRole("button", { name: "Purchase orders" }).click();
+  const order = page.locator("tr").filter({ hasText: "PO-2381" });
+  await order.getByRole("button", { name: "3 of 4" }).click();
+  await page.getByLabel("Delivery reference").fill("SLIP-424");
+  await page.getByLabel("Received now").fill("2");
+  await expect(
+    page.getByRole("button", { name: "Record receipt" }),
+  ).toBeDisabled();
+  await page.getByLabel("Received now").fill("1");
+  await page.getByRole("button", { name: "Record receipt" }).click();
+  await expect(order).toContainText("4 of 4");
+  await page.getByRole("button", { name: "Invoices", exact: true }).click();
+  const invoice = page.locator("tr").filter({ hasText: "INV-4083" });
+  await expect(invoice).toContainText("Ready");
+  await invoice.click();
+  await expect(page.getByText(/4 of 4 received/)).toBeVisible();
+});

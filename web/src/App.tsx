@@ -33,6 +33,14 @@ import {
 } from "lucide-react";
 import "@fontsource-variable/inter";
 type Order = { supplier: string; po: string; total: string; currency: string };
+type PurchaseOrder = Order & {
+  items?: Bill["items"];
+  received: number[];
+  receipts: { reference: string; quantities: number[]; at: string }[];
+};
+function outstanding(order: PurchaseOrder) {
+  return order.items?.map((item, i) => item.quantity - order.received[i]) ?? [];
+}
 type Rules = {
   automatic: boolean;
   auto_below: string;
@@ -72,7 +80,7 @@ type Data = {
   rules: Rules;
   managerConfigured: boolean;
   invoices: Bill[];
-  orders: Order[];
+  orders: PurchaseOrder[];
   events: {
     id: number;
     bill: number | null;
@@ -181,6 +189,9 @@ function App() {
     [query, Q] = useState(""),
     [page, P] = useState(0),
     [draft, D] = useState<Bill>(),
+    [receiving, receive] = useState<PurchaseOrder>(),
+    [reference, setReference] = useState(""),
+    [quantities, setQuantities] = useState<string[]>([]),
     [upload, U] = useState(false),
     [rules, editRules] = useState<Rules>(),
     [managerPassword, setManagerPassword] = useState(""),
@@ -204,9 +215,9 @@ function App() {
       .catch((e) => E(e.message));
   }, []);
   useEffect(() => {
-    if (upload || draft || rules) modal.current?.showModal();
+    if (upload || draft || rules || receiving) modal.current?.showModal();
     else modal.current?.close();
-  }, [upload, draft, rules]);
+  }, [upload, draft, rules, receiving]);
   useEffect(() => {
     if (notice) {
       const t = setTimeout(() => N(""), 3000);
@@ -386,7 +397,27 @@ function App() {
       setManagerPassword("");
     }
   }
+  async function recordReceipt() {
+    if (!receiving) return;
+    B(true);
+    E("");
+    try {
+      await api("orders/" + encodeURIComponent(receiving.po) + "/receipts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reference, quantities: quantities.map(Number) }),
+      });
+      set(await api("dashboard"));
+      close();
+      N("Receipt recorded");
+    } catch (e) {
+      E((e as Error).message);
+    } finally {
+      B(false);
+    }
+  }
   function close() {
+    receive(undefined);
     editRules(undefined);
     setManagerPassword("");
     U(false);
@@ -489,6 +520,13 @@ function App() {
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 500);
   }
+  const purchase =
+    draft && orders.find((o) => o.po === draft.po.trim().toUpperCase());
+  const remaining = receiving ? outstanding(receiving) : [];
+  const canReceive =
+    receiving &&
+    remaining.some((n) => n > 0) &&
+    !invoices.some((b) => b.po === receiving.po && b.status === "Approved");
   const locked = draft?.status === "Approved";
   const managerNeeded =
     draft &&
@@ -831,6 +869,7 @@ function App() {
                   <th>Supplier</th>
                   <th>Order</th>
                   <th>Amount</th>
+                  <th>Received</th>
                   <th>Approved invoice</th>
                 </tr>
               </thead>
@@ -842,6 +881,23 @@ function App() {
                     </td>
                     <td>{o.po}</td>
                     <td>{amount(o)}</td>
+                    <td>
+                      <button
+                        className="receiptButton"
+                        onClick={() => {
+                          receive(o);
+                          setReference("");
+                          setQuantities(outstanding(o).map(() => "0"));
+                        }}
+                      >
+                        {o.items?.length
+                          ? o.received.reduce((a, b) => a + b, 0) +
+                            " of " +
+                            o.items.reduce((a, b) => a + b.quantity, 0)
+                          : "Missing order lines"}
+                        <ChevronRight />
+                      </button>
+                    </td>
                     <td>
                       {invoices.find(
                         (b) => b.po === o.po && b.status === "Approved",
@@ -886,16 +942,112 @@ function App() {
       >
         <footer>
           <h2>
-            {rules
-              ? "Approval rules"
-              : upload
-                ? "Upload invoice"
-                : draft?.number || "Invoice details"}
+            {receiving
+              ? "Goods receipts · " + receiving.po
+              : rules
+                ? "Approval rules"
+                : upload
+                  ? "Upload invoice"
+                  : draft?.number || "Invoice details"}
           </h2>
           <button disabled={busy} aria-label="Close" onClick={close}>
             <X />
           </button>
         </footer>
+        {receiving && (
+          <>
+            <fieldset disabled={busy} className="receiving">
+              <strong>
+                {receiving.supplier} · {amount(receiving)}
+              </strong>
+              {receiving.items?.length ? (
+                receiving.items.map((item, i) => (
+                  <div className="receiptLine" key={i}>
+                    <span>
+                      {item.description}
+                      <br />
+                      {receiving.received[i]} of {item.quantity} received ·{" "}
+                      {receiving.currency} {item.unit_price} each
+                    </span>
+                    {canReceive && remaining[i] > 0 && (
+                      <label>
+                        Received now
+                        <input
+                          type="number"
+                          min={0}
+                          max={remaining[i]}
+                          value={quantities[i]}
+                          onChange={(e) =>
+                            setQuantities(
+                              quantities.map((v, n) =>
+                                n === i ? e.target.value : v,
+                              ),
+                            )
+                          }
+                        />
+                      </label>
+                    )}
+                  </div>
+                ))
+              ) : (
+                <p>
+                  Purchase order line items are required before recording a
+                  delivery.
+                </p>
+              )}
+              {canReceive && (
+                <label>
+                  Delivery reference
+                  <input
+                    maxLength={80}
+                    value={reference}
+                    onChange={(e) => setReference(e.target.value)}
+                    placeholder="Packing slip or receipt number"
+                  />
+                </label>
+              )}
+              <h3>Delivery history</h3>
+              {!receiving.receipts.length && (
+                <span>No deliveries recorded</span>
+              )}
+              {receiving.receipts.map((r) => (
+                <div className="receiptLine" key={r.reference}>
+                  <span>
+                    {r.reference} · {new Date(r.at).toLocaleDateString()}
+                    <br />
+                    {r.quantities
+                      .map((n, i) =>
+                        n ? receiving.items?.[i].description + " × " + n : "",
+                      )
+                      .filter(Boolean)
+                      .join(", ")}
+                  </span>
+                </div>
+              ))}
+            </fieldset>
+            {canReceive && (
+              <footer>
+                <button disabled={busy} onClick={close}>
+                  Cancel
+                </button>
+                <button
+                  className="primary"
+                  onClick={recordReceipt}
+                  disabled={
+                    busy ||
+                    !reference.trim() ||
+                    !quantities.some((q) => Number(q) > 0) ||
+                    quantities.some(
+                      (q, i) => !/^\d+$/.test(q) || Number(q) > remaining[i],
+                    )
+                  }
+                >
+                  Record receipt
+                </button>
+              </footer>
+            )}
+          </>
+        )}
         {rules && (
           <>
             <fieldset
@@ -1155,6 +1307,18 @@ function App() {
                   </option>
                 ))}
               </datalist>
+              {purchase?.items?.length ? (
+                <section className="mailinfo">
+                  <strong>{purchase.po} · Ordered and received</strong>
+                  {purchase.items.map((item, i) => (
+                    <span key={i}>
+                      {item.description} · {purchase.received[i]} of{" "}
+                      {item.quantity} received · {purchase.currency}{" "}
+                      {item.unit_price} each
+                    </span>
+                  ))}
+                </section>
+              ) : null}
               <h3>Line items</h3>
               {draft.items.map((item, i) => (
                 <div className="line" key={i}>

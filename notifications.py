@@ -125,7 +125,7 @@ class Notifications:
             )
         else:
             lines.append(
-                "The purchase order matches. Review the original PDF and approve the invoice in InvoiceFlow."
+                "The purchase order and recorded deliveries match. Review the original PDF and approve the invoice in InvoiceFlow."
             )
         lines.extend(["", f"Open invoice: {self.url}/?invoice={job.invoice_id}"])
         msg.set_content("\n".join(lines))

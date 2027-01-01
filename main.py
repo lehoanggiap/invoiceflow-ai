@@ -31,6 +31,7 @@ from gmail import CALLBACK
 from inbox import Base, EmailSource, init_database
 from notifications import Notification, Notifications
 from providers import extract, provider
+from receiving import Delivery, Order, Receipt, compare, record
 
 engine = create_engine(
     os.getenv(
@@ -50,12 +51,6 @@ class Bill(Base):
     approved_po = Column(String, unique=True)
     source = Column(String)
     version = Column(Integer, default=1)
-
-
-class Order(Base):
-    __tablename__ = "orders"
-    po = Column(String, primary_key=True)
-    data = Column(JSON)
 
 
 class Event(Base):
@@ -94,13 +89,45 @@ def make_bill(d, raw, source):
     )
 
 
+def sample_order(i, d):
+    data = d.model_dump(include={"supplier", "currency", "total", "po", "items"})
+    if i in (0, 7, 16):
+        data["total"] = str(Decimal(d.total) - 100)
+    order = Order(po=d.po, data=data)
+    if i != 10:
+        qty = d.items[0].quantity - int(i == 3)
+        order.receipts.append(Receipt(reference="SAMPLE-" + d.po, quantities=[qty]))
+    return order
+
+
+def upgrade_samples(s):
+    sample_pos = set(
+        s.scalars(select(Bill.data["po"].as_string()).where(Bill.source == "Sample"))
+    )
+    if not sample_pos:
+        return
+    legacy = {
+        o.po: o
+        for o in s.scalars(select(Order))
+        if "items" not in o.data and not o.receipts
+    }
+    for i in range(-1, 25):
+        d = sample(i)
+        if d.po not in sample_pos and i not in (-1, 4, 12):
+            continue
+        existing = legacy.get(d.po)
+        if not existing:
+            continue
+        template = sample_order(i, d)
+        if existing.data == {k: v for k, v in template.data.items() if k != "items"}:
+            existing.data = template.data
+            existing.receipts = list(template.receipts)
+
+
 def seed(s):
     for i in range(24, -2, -1):
         d = sample(i)
-        order = d.model_dump(include={"supplier", "currency", "total", "po"})
-        if i in (0, 7, 16):
-            order["total"] = str(Decimal(d.total) - 100)
-        s.add(Order(po=d.po, data=order))
+        s.add(sample_order(i, d))
         if i < 0:
             continue
         if i in (4, 12):
@@ -119,6 +146,8 @@ async def lifespan(app):
     with Session(engine) as s, s.begin():
         if os.getenv("DEMO", "1") == "1" and not s.scalar(select(Bill.id)):
             seed(s)
+        elif os.getenv("DEMO", "1") == "1":
+            upgrade_samples(s)
         app.state.password = os.getenv("INVOICEFLOW_PASSWORD")
         app.state.manager_password = os.getenv("INVOICEFLOW_MANAGER_PASSWORD")
         if (
@@ -317,6 +346,11 @@ def review(s, b, used=None, rules=None):
             ):
                 errors.append(f"PO {key} is {expected}.")
                 match = "Mismatch"
+        if not b.approved_po:
+            differences = compare(order, d)
+            if differences:
+                errors.extend(differences)
+                match = "Mismatch"
         if used is None:
             used = dict(
                 s.execute(
@@ -357,6 +391,38 @@ def retry_email(id: int):
         job.state = "pending"
         job.due = datetime.now(UTC)
     return id
+
+
+@app.post("/api/orders/{po}/receipts", status_code=201)
+def receive(po: str, delivery: Delivery):
+    with Session(engine) as s, s.begin():
+        rules = current_rules(s, lock=True)
+        order = s.get(Order, po, with_for_update=True)
+        if not order:
+            raise HTTPException(404, "Purchase order not found.")
+        if s.scalar(select(Bill.id).where(Bill.approved_po == po)):
+            raise HTTPException(409, "This order is already approved.")
+        try:
+            record(order, delivery)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        s.flush()
+        receipt = order.receipts[-1]
+        s.add(
+            Event(
+                action=f"Receipt {receipt.reference} · {sum(receipt.quantities)} received",
+                at=receipt.at,
+                snapshot={"number": po, "quantities": receipt.quantities},
+            )
+        )
+        if app.state.mail.mode != "off":
+            for bill in s.scalars(
+                select(Bill)
+                .options(defer(Bill.pdf))
+                .where(Bill.data["po"].as_string() == po, Bill.approved_po.is_(None))
+            ):
+                app.state.mail.queue(s, review(s, bill, rules=rules))
+        return order.details()
 
 
 @app.get("/api/dashboard")
@@ -410,7 +476,7 @@ def dashboard():
                     select(Bill).options(defer(Bill.pdf)).order_by(Bill.id.desc())
                 )
             ],
-            "orders": [o.data for o in orders],
+            "orders": [o.details() for o in orders],
             "events": [
                 {
                     "id": e.id,
