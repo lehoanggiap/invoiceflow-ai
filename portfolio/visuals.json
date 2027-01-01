@@ -1,0 +1,41 @@
+{
+  "name": "InvoiceFlow AI",
+  "slug": "InvoiceFlow",
+  "architecture": {
+    "steps": [
+      ["file-pdf", "Invoice intake", "Gmail or PDF upload"],
+      ["fastapi", "FastAPI", "Skip duplicate files"],
+      ["brain", "AI extraction", "Classify and read PDFs"],
+      ["list-checks", "Three-way match", "Check items and totals"],
+      ["user-check", "Approval rules", "React review dashboard"],
+      ["file-csv", "CSV export", "Filtered invoices"]
+    ],
+    "providers": {
+      "at": 3,
+      "label": "Choose an AI provider",
+      "items": [["qwen", "Qwen", "Local via Ollama"], ["openai", "OpenAI", "Cloud API"]]
+    },
+    "support": [
+      [2, "both", "postgres", "PostgreSQL", "PDFs and audit history"],
+      [4, "in", "clipboard-text", "Purchasing records", "Orders and receipts"],
+      [5, "out", "cloud-check", "QuickBooks", "Sandbox bills on approval"]
+    ]
+  },
+  "workflow": {
+    "headline": "Four units billed, three received",
+    "summary": "InvoiceFlow checks each invoice against the purchase order and delivery records before approval.",
+    "steps": [
+      ["mail", "Receive invoice", "Forma Design emails invoice INV-4083 for $7,560. InvoiceFlow picks up the PDF.", "Gmail"],
+      ["brain", "Read line items", "AI reads PO-2381, four units at $1,800 each and $360 in tax.", "Qwen or OpenAI"],
+      ["list-checks", "Hold approval", "The order covers all four units, but the receipt covers only three. InvoiceFlow blocks approval.", "Three-way match"],
+      ["user-check", "Record delivery", "Staff record the last unit when it arrives. The invoice now matches, and a manager can approve it.", "React dashboard"]
+    ],
+    "highlight": 3,
+    "example": {
+      "title": "Example · PO-2381",
+      "metrics": [["Billed", "4 units"], ["Received", "3 units"]],
+      "outcome": "Approval blocked",
+      "reason": "The $7,560 invoice stays on hold until staff confirm the last $1,800 unit."
+    }
+  }
+}
